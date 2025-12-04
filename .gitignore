@@ -1,0 +1,16 @@
+# Firebase yapılandırma dosyaları (gizli bilgiler içerir)
+firebase-config.js
+
+# IDE dosyaları
+.vscode/
+.idea/
+*.code-workspace
+
+# OS dosyaları
+.DS_Store
+Thumbs.db
+
+# Geçici dosyalar
+*.tmp
+*.log
+

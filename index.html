@@ -1,0 +1,235 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>IR Kumanda Kontrol Sistemi</title>
+    <!-- Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Firebase v8 SDK -->
+    <script src="https://www.gstatic.com/firebasejs/8.10.1/firebase-app.js"></script>
+    <script src="https://www.gstatic.com/firebasejs/8.10.1/firebase-database.js"></script>
+    <script src="https://www.gstatic.com/firebasejs/8.10.1/firebase-auth.js"></script>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap');
+        body { font-family: 'Inter', sans-serif; }
+    </style>
+</head>
+<body class="bg-gradient-to-br from-purple-600 via-blue-600 to-indigo-700 min-h-screen">
+    <!-- Login/Register Modal -->
+    <div id="authModal" class="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50">
+        <div class="bg-white rounded-2xl shadow-2xl p-8 w-full max-w-md mx-4">
+            <div class="text-center mb-6">
+                <h2 class="text-3xl font-bold text-gray-800 mb-2">IR Kumanda Sistemi</h2>
+                <p class="text-gray-600">Giriş yapın veya kayıt olun</p>
+            </div>
+            
+            <!-- Login Form -->
+            <div id="loginForm">
+                <div class="mb-4">
+                    <label class="block text-gray-700 text-sm font-medium mb-2">E-posta</label>
+                    <input type="email" id="loginEmail" 
+                           class="w-full px-4 py-3 border border-gray-300 rounded-lg focus:ring-2 focus:ring-purple-500 focus:border-transparent outline-none transition"
+                           placeholder="ornek@email.com">
+                </div>
+                <div class="mb-6">
+                    <label class="block text-gray-700 text-sm font-medium mb-2">Şifre</label>
+                    <input type="password" id="loginPassword" 
+                           class="w-full px-4 py-3 border border-gray-300 rounded-lg focus:ring-2 focus:ring-purple-500 focus:border-transparent outline-none transition"
+                           placeholder="••••••••">
+                </div>
+                <button onclick="handleLogin()" 
+                        class="w-full bg-gradient-to-r from-purple-600 to-blue-600 text-white py-3 rounded-lg font-semibold hover:from-purple-700 hover:to-blue-700 transition transform hover:scale-105 shadow-lg">
+                    Giriş Yap
+                </button>
+                <p class="text-center mt-4 text-sm text-gray-600">
+                    Hesabınız yok mu? 
+                    <a href="#" onclick="showRegister()" class="text-purple-600 font-semibold hover:underline">Kayıt Ol</a>
+                </p>
+            </div>
+            
+            <!-- Register Form -->
+            <div id="registerForm" class="hidden">
+                <div class="mb-4">
+                    <label class="block text-gray-700 text-sm font-medium mb-2">E-posta</label>
+                    <input type="email" id="registerEmail" 
+                           class="w-full px-4 py-3 border border-gray-300 rounded-lg focus:ring-2 focus:ring-purple-500 focus:border-transparent outline-none transition"
+                           placeholder="ornek@email.com">
+                </div>
+                <div class="mb-4">
+                    <label class="block text-gray-700 text-sm font-medium mb-2">Şifre</label>
+                    <input type="password" id="registerPassword" 
+                           class="w-full px-4 py-3 border border-gray-300 rounded-lg focus:ring-2 focus:ring-purple-500 focus:border-transparent outline-none transition"
+                           placeholder="En az 6 karakter">
+                </div>
+                <div class="mb-6">
+                    <label class="block text-gray-700 text-sm font-medium mb-2">Şifre Tekrar</label>
+                    <input type="password" id="registerPasswordConfirm" 
+                           class="w-full px-4 py-3 border border-gray-300 rounded-lg focus:ring-2 focus:ring-purple-500 focus:border-transparent outline-none transition"
+                           placeholder="Şifrenizi tekrar girin">
+                </div>
+                <button onclick="handleRegister()" 
+                        class="w-full bg-gradient-to-r from-purple-600 to-blue-600 text-white py-3 rounded-lg font-semibold hover:from-purple-700 hover:to-blue-700 transition transform hover:scale-105 shadow-lg">
+                    Kayıt Ol
+                </button>
+                <p class="text-center mt-4 text-sm text-gray-600">
+                    Zaten hesabınız var mı? 
+                    <a href="#" onclick="showLogin()" class="text-purple-600 font-semibold hover:underline">Giriş Yap</a>
+                </p>
+            </div>
+            
+            <div id="authError" class="mt-4 p-3 bg-red-100 border border-red-400 text-red-700 rounded-lg hidden"></div>
+        </div>
+    </div>
+
+    <!-- Main App (Hidden until login) -->
+    <div id="mainApp" class="hidden">
+        <!-- Header -->
+        <header class="bg-white shadow-lg">
+            <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-4">
+                <div class="flex justify-between items-center">
+                    <h1 class="text-2xl font-bold bg-gradient-to-r from-purple-600 to-blue-600 bg-clip-text text-transparent">
+                        📺 IR Kumanda Kontrol Sistemi
+                    </h1>
+                    <div class="flex items-center gap-4">
+                        <div id="connectionStatus" class="flex items-center gap-2 px-4 py-2 rounded-full bg-gray-100">
+                            <span id="statusDot" class="w-3 h-3 rounded-full bg-red-500 animate-pulse"></span>
+                            <span id="statusText" class="text-sm font-medium text-gray-700">Bağlanıyor...</span>
+                        </div>
+                        <div class="flex items-center gap-2">
+                            <span id="userEmail" class="text-sm text-gray-600"></span>
+                            <button id="loginBtn" onclick="showAuthModal()" 
+                                    class="px-4 py-2 bg-purple-500 text-white rounded-lg hover:bg-purple-600 transition text-sm font-medium">
+                                Giriş Yap
+                            </button>
+                            <button id="logoutBtn" onclick="handleLogout()" 
+                                    class="px-4 py-2 bg-red-500 text-white rounded-lg hover:bg-red-600 transition text-sm font-medium hidden">
+                                Çıkış
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </header>
+
+        <!-- Main Content -->
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8">
+            <!-- Remote Selection -->
+            <div class="bg-white rounded-xl shadow-lg p-6 mb-6">
+                <h2 class="text-xl font-semibold text-gray-800 mb-4">Kumanda Seçimi</h2>
+                <div class="flex gap-4">
+                    <select id="remoteSelect" 
+                            class="flex-1 px-4 py-3 border border-gray-300 rounded-lg focus:ring-2 focus:ring-purple-500 focus:border-transparent outline-none">
+                        <option value="">Kumanda seçin...</option>
+                    </select>
+                    <button onclick="showNewRemoteDialog()" 
+                            class="px-6 py-3 bg-gradient-to-r from-purple-600 to-blue-600 text-white rounded-lg hover:from-purple-700 hover:to-blue-700 transition font-semibold shadow-lg">
+                        + Yeni Kumanda
+                    </button>
+                </div>
+            </div>
+
+            <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                <!-- Button Management -->
+                <div id="buttonSection" class="hidden bg-white rounded-xl shadow-lg p-6">
+                    <h2 class="text-xl font-semibold text-gray-800 mb-4">Tuş Yönetimi</h2>
+                    <div id="buttonGrid" class="grid grid-cols-2 sm:grid-cols-3 gap-3 mb-4">
+                        <!-- Buttons will be added here -->
+                    </div>
+                    <button onclick="showAddButtonDialog()" 
+                            class="w-full px-4 py-3 bg-green-500 text-white rounded-lg hover:bg-green-600 transition font-semibold">
+                        + Yeni Tuş Ekle
+                    </button>
+                </div>
+
+                <!-- Remote Control Display -->
+                <div id="remoteSection" class="hidden bg-white rounded-xl shadow-lg p-6">
+                    <h2 class="text-xl font-semibold text-gray-800 mb-4">Kumanda Kontrolü</h2>
+                    <div id="remoteDisplay" class="flex flex-col items-center justify-center min-h-[400px] bg-gradient-to-br from-gray-800 to-gray-900 rounded-xl p-8">
+                        <!-- Remote will be rendered here -->
+                        <p class="text-gray-400 text-center">Kumanda görünümü burada görünecek</p>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Modals -->
+    <!-- New Remote Modal -->
+    <div id="newRemoteDialog" class="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50 hidden">
+        <div class="bg-white rounded-2xl shadow-2xl p-8 w-full max-w-md mx-4">
+            <div class="flex justify-between items-center mb-6">
+                <h3 class="text-2xl font-bold text-gray-800">Yeni Kumanda Ekle</h3>
+                <button onclick="closeNewRemoteDialog()" class="text-gray-500 hover:text-gray-700 text-2xl">&times;</button>
+            </div>
+            <input type="text" id="newRemoteName" placeholder="Kumanda adı (örn: Projeksiyon)" 
+                   class="w-full px-4 py-3 border border-gray-300 rounded-lg mb-4 focus:ring-2 focus:ring-purple-500 focus:border-transparent outline-none">
+            <input type="text" id="newRemoteId" placeholder="Kumanda ID (örn: epson_projector)" 
+                   class="w-full px-4 py-3 border border-gray-300 rounded-lg mb-6 focus:ring-2 focus:ring-purple-500 focus:border-transparent outline-none">
+            <div class="flex gap-3">
+                <button onclick="createNewRemote()" 
+                        class="flex-1 px-4 py-3 bg-gradient-to-r from-purple-600 to-blue-600 text-white rounded-lg hover:from-purple-700 hover:to-blue-700 transition font-semibold">
+                    Oluştur
+                </button>
+                <button onclick="closeNewRemoteDialog()" 
+                        class="flex-1 px-4 py-3 bg-gray-300 text-gray-700 rounded-lg hover:bg-gray-400 transition font-semibold">
+                    İptal
+                </button>
+            </div>
+        </div>
+    </div>
+
+    <!-- New Button Modal -->
+    <div id="newButtonDialog" class="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50 hidden">
+        <div class="bg-white rounded-2xl shadow-2xl p-8 w-full max-w-md mx-4">
+            <div class="flex justify-between items-center mb-6">
+                <h3 class="text-2xl font-bold text-gray-800">Yeni Tuş Ekle</h3>
+                <button onclick="closeNewButtonDialog()" class="text-gray-500 hover:text-gray-700 text-2xl">&times;</button>
+            </div>
+            <input type="text" id="newButtonName" placeholder="Tuş adı (örn: Power, Menu)" 
+                   class="w-full px-4 py-3 border border-gray-300 rounded-lg mb-6 focus:ring-2 focus:ring-purple-500 focus:border-transparent outline-none">
+            <div class="flex gap-3 mb-4">
+                <button onclick="startLearning()" 
+                        class="flex-1 px-4 py-3 bg-gradient-to-r from-purple-600 to-blue-600 text-white rounded-lg hover:from-purple-700 hover:to-blue-700 transition font-semibold">
+                    Kaydet
+                </button>
+                <button onclick="closeNewButtonDialog()" 
+                        class="flex-1 px-4 py-3 bg-gray-300 text-gray-700 rounded-lg hover:bg-gray-400 transition font-semibold">
+                    İptal
+                </button>
+            </div>
+            <div id="learningStatus" class="hidden p-4 bg-blue-50 rounded-lg">
+                <p class="text-center text-blue-800 font-medium mb-2">📡 Kumanda tuşuna basın... (15 saniye)</p>
+                <div class="w-full bg-blue-200 rounded-full h-2">
+                    <div id="progressFill" class="bg-blue-600 h-2 rounded-full transition-all duration-15000" style="width: 0%"></div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Firebase Configuration -->
+    <script>
+        const firebaseConfig = {
+            apiKey: "AIzaSyAGJPvnaEo7ZkvnL6VadY1gTR7_MdFvD0I",
+            authDomain: "ir-project-5e628.firebaseapp.com",
+            databaseURL: "https://ir-project-5e628-default-rtdb.firebaseio.com",
+            projectId: "ir-project-5e628",
+            storageBucket: "ir-project-5e628.firebasestorage.app",
+            messagingSenderId: "129917951462",
+            appId: "1:129917951462:web:8e6035b4d15651710f0a27"
+        };
+        
+        if (typeof firebase !== 'undefined') {
+            firebase.initializeApp(firebaseConfig);
+            window.database = firebase.database();
+            window.auth = firebase.auth();
+            window.DEVICE_ID = "deneyap-mini-1";  // Arduino kodundaki DEVICE_ID ile aynı olmalı
+            console.log('✅ Firebase başlatıldı');
+        } else {
+            console.error('❌ Firebase kütüphanesi yüklenemedi!');
+        }
+    </script>
+    
+    <script src="app.js"></script>
+</body>
+</html>
