@@ -59,6 +59,8 @@ decode_results irResults;
 
 // Network
 WiFiClientSecure client;
+unsigned long lastWebCheck = 0;
+const unsigned long WEB_CHECK_INTERVAL = 10000;  // 10 saniyede bir (sadece boştayken)
 
 // ==================== FIREBASE FONKSİYONLARI ====================
 String firebaseGET(const String& path) {
@@ -106,6 +108,89 @@ void updateFirebaseLockStatus() {
   
   String json = "{\"locked\":" + String(systemLocked ? "true" : "false") + "}";
   firebasePUT("deviceStatus/" + String(DEVICE_ID), json);
+}
+
+// Web komutlarını kontrol et (non-blocking, sadece boştayken çağrılır)
+void checkWebCommands() {
+  if (WiFi.status() != WL_CONNECTED) return;
+  
+  // Kilit açma
+  String data = firebaseGET("unlock/" + String(DEVICE_ID));
+  if (data.indexOf("\"unlock\":true") >= 0 && data.indexOf("\"handled\":false") >= 0) {
+    systemLocked = false;
+    Serial.println("\n🔓 WEB: Kilit açıldı!");
+    updateFirebaseLockStatus();
+    firebasePATCH("unlock/" + String(DEVICE_ID), "{\"handled\":true}");
+    return;
+  }
+  
+  // Kilitleme
+  data = firebaseGET("lockCommand/" + String(DEVICE_ID));
+  if (data.indexOf("\"lock\":true") >= 0 && data.indexOf("\"handled\":false") >= 0) {
+    systemLocked = true;
+    Serial.println("\n🔒 WEB: Kilitlendi!");
+    updateFirebaseLockStatus();
+    firebasePATCH("lockCommand/" + String(DEVICE_ID), "{\"handled\":true}");
+    return;
+  }
+  
+  // Şifre güncelleme
+  data = firebaseGET("settings/" + String(DEVICE_ID) + "/morsePassword");
+  if (data.length() > 2 && data != "null") {
+    data.replace("\"", "");
+    data.trim();
+    if (data.length() > 0 && data != morsePassword) {
+      morsePassword = data;
+      Serial.println("🔑 Yeni şifre: " + morsePassword);
+    }
+  }
+  
+  // IR öğrenme isteği (kilit açıksa)
+  if (!systemLocked) {
+    data = firebaseGET("learnRequests/" + String(DEVICE_ID));
+    if (data.indexOf("\"handled\":false") >= 0) {
+      DynamicJsonDocument doc(512);
+      if (deserializeJson(doc, data) == DeserializationError::Ok) {
+        String remoteId = doc["remoteId"] | "";
+        String button = doc["button"] | "";
+        if (remoteId.length() > 0 && button.length() > 0) {
+          Serial.println("\n📡 WEB: Sinyal bekleniyor - " + button);
+          
+          unsigned long start = millis();
+          bool ok = false;
+          while (millis() - start < 10000) {
+            if (irrecv.decode(&irResults)) {
+              uploadIRSignal(remoteId, button, irResults);
+              irrecv.resume();
+              ok = true;
+              break;
+            }
+            // Morse butonu kontrolü - öğrenme sırasında bile çalışsın
+            processMorseButton();
+            delay(10);
+          }
+          if (!ok) Serial.println("⏱️ Zaman aşımı!");
+          firebasePATCH("learnRequests/" + String(DEVICE_ID), 
+                        "{\"handled\":true,\"success\":" + String(ok ? "true" : "false") + "}");
+        }
+      }
+    }
+    
+    // IR gönderme komutu
+    data = firebaseGET("commands/" + String(DEVICE_ID));
+    if (data.indexOf("\"executed\":false") >= 0) {
+      DynamicJsonDocument doc(512);
+      if (deserializeJson(doc, data) == DeserializationError::Ok) {
+        String remoteId = doc["remoteId"] | "";
+        String button = doc["button"] | "";
+        if (remoteId.length() > 0 && button.length() > 0) {
+          Serial.println("\n📤 WEB: Gönderiliyor - " + button);
+          sendIRSignal(remoteId, button);
+          firebasePATCH("commands/" + String(DEVICE_ID), "{\"executed\":true}");
+        }
+      }
+    }
+  }
 }
 
 // ==================== MORSE FONKSİYONLARI ====================
@@ -367,15 +452,22 @@ void setup() {
   Serial.println("📌 Morse Şifresi: " + morsePassword);
   Serial.println("   • Kısa basış (<250ms) = nokta (.)");
   Serial.println("   • Uzun basış (>250ms) = çizgi (-)");
-  Serial.println("   • 1.5 sn bekle = şifre kontrolü\n");
+  Serial.println("   • 1.5 sn bekle = şifre kontrolü");
+  Serial.println("🌐 Web kontrol: 10 sn aralıklarla\n");
 }
 
 void loop() {
-  // 1. Morse butonu - her zaman çalışır
+  // 1. Morse butonu - HER ZAMAN öncelikli
   processMorseButton();
   
   // 2. Seri komutlar
   processSerialCommand();
+  
+  // 3. Web kontrol - SADECE boştayken ve morse girişi yokken
+  //    waitingForTimeout = morse girişi yapılıyor demek, o zaman web kontrolü yapma
+  if (!waitingForTimeout && WiFi.status() == WL_CONNECTED) {
+    checkWebCommands();
+  }
   
   delay(10);
 }
