@@ -114,6 +114,60 @@
 
         <!-- Main Content -->
         <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8">
+            <!-- Lock Status Panel -->
+            <div id="lockStatusPanel" class="bg-white rounded-xl shadow-lg p-6 mb-6">
+                <div class="flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
+                    <div class="flex items-center gap-4">
+                        <span id="lockIcon" class="text-5xl">🔒</span>
+                        <div>
+                            <h2 class="text-xl font-semibold text-gray-800">Cihaz Durumu</h2>
+                            <p id="lockStatusText" class="text-red-600 font-semibold">Kilitli</p>
+                            <p id="lastActivityText" class="text-sm text-gray-500 mt-1">Son aktivite: -</p>
+                        </div>
+                    </div>
+                    
+                    <!-- Canlı Morse Girişi Paneli -->
+                    <div id="morseInputPanel" class="flex-1 max-w-md mx-4 bg-gray-900 rounded-xl p-4">
+                        <div class="flex items-center justify-between mb-2">
+                            <span class="text-green-400 text-xs font-mono">MORSE GİRİŞİ</span>
+                            <span id="morseStatus" class="text-yellow-400 text-xs">Bekleniyor...</span>
+                        </div>
+                        <div id="morseInputDisplay" class="bg-black rounded-lg p-3 font-mono text-2xl text-green-400 text-center min-h-[50px] flex items-center justify-center">
+                            <span class="text-gray-600">-</span>
+                        </div>
+                        <div class="mt-2 text-center">
+                            <span class="text-gray-400 text-xs">Kısa basış = •  |  Uzun basış = —</span>
+                        </div>
+                    </div>
+                    
+                    <div class="flex flex-col gap-2">
+                        <button id="unlockBtn" onclick="unlockDevice()" 
+                                class="px-6 py-3 bg-green-500 text-white rounded-lg hover:bg-green-600 transition font-semibold shadow-lg flex items-center gap-2">
+                            <span>🔓</span> Kilidi Aç
+                        </button>
+                        <button id="lockBtn" onclick="lockDevice()" 
+                                class="px-6 py-3 bg-red-500 text-white rounded-lg hover:bg-red-600 transition font-semibold shadow-lg hidden flex items-center gap-2">
+                            <span>🔒</span> Kilitle
+                        </button>
+                        <button onclick="showMorseSettingsDialog()" 
+                                class="px-6 py-3 bg-purple-500 text-white rounded-lg hover:bg-purple-600 transition font-semibold shadow-lg flex items-center gap-2">
+                            <span>⚙️</span> Morse Ayarları
+                        </button>
+                    </div>
+                </div>
+                
+                <!-- Timeout Göstergesi -->
+                <div id="timeoutBar" class="mt-4 hidden">
+                    <div class="flex justify-between text-sm text-gray-600 mb-1">
+                        <span>Otomatik kilitleme</span>
+                        <span id="timeoutText">2:00</span>
+                    </div>
+                    <div class="w-full bg-gray-200 rounded-full h-2">
+                        <div id="timeoutProgress" class="bg-gradient-to-r from-green-500 to-yellow-500 h-2 rounded-full transition-all duration-1000" style="width: 100%"></div>
+                    </div>
+                </div>
+            </div>
+
             <!-- Remote Selection -->
             <div class="bg-white rounded-xl shadow-lg p-6 mb-6">
                 <h2 class="text-xl font-semibold text-gray-800 mb-4">Kumanda Seçimi</h2>
@@ -203,6 +257,102 @@
                 <div class="w-full bg-blue-200 rounded-full h-2">
                     <div id="progressFill" class="bg-blue-600 h-2 rounded-full transition-all duration-15000" style="width: 0%"></div>
                 </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Morse Settings Modal -->
+    <div id="morseSettingsDialog" class="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50 hidden">
+        <div class="bg-white rounded-2xl shadow-2xl p-8 w-full max-w-lg mx-4 max-h-[90vh] overflow-y-auto">
+            <div class="flex justify-between items-center mb-6">
+                <h3 class="text-2xl font-bold text-gray-800">🔑 Morse Şifre Ayarları</h3>
+                <button onclick="closeMorseSettingsDialog()" class="text-gray-500 hover:text-gray-700 text-2xl">&times;</button>
+            </div>
+            
+            <!-- Mevcut Şifre -->
+            <div class="mb-6 p-4 bg-gradient-to-r from-purple-100 to-blue-100 rounded-xl">
+                <label class="block text-gray-700 text-sm font-medium mb-2">Mevcut Morse Şifresi</label>
+                <div id="currentMorsePassword" class="px-4 py-3 bg-white rounded-lg font-mono text-2xl text-center border-2 border-purple-300">.-</div>
+                <p id="currentMorseChar" class="text-center text-purple-600 font-semibold mt-2">= A</p>
+            </div>
+            
+            <!-- Yeni Şifre Girişi -->
+            <div class="mb-6">
+                <label class="block text-gray-700 text-sm font-medium mb-2">Yeni Morse Şifresi</label>
+                <div class="flex gap-2">
+                    <input type="text" id="newMorsePassword" placeholder="Örn: .-.-" 
+                           class="flex-1 px-4 py-3 border border-gray-300 rounded-lg focus:ring-2 focus:ring-purple-500 focus:border-transparent outline-none font-mono text-xl"
+                           oninput="updateMorsePreview()">
+                    <button onclick="clearMorseInput()" class="px-4 py-3 bg-gray-200 rounded-lg hover:bg-gray-300 transition">
+                        Temizle
+                    </button>
+                </div>
+                <p id="newMorsePreview" class="text-sm text-gray-500 mt-2">Önizleme: -</p>
+            </div>
+            
+            <!-- Hızlı Butonlar -->
+            <div class="mb-6">
+                <label class="block text-gray-700 text-sm font-medium mb-2">Hızlı Giriş</label>
+                <div class="flex gap-2">
+                    <button onclick="addMorseChar('.')" class="flex-1 py-4 bg-gray-800 text-white rounded-lg text-3xl hover:bg-gray-700 transition">
+                        •
+                    </button>
+                    <button onclick="addMorseChar('-')" class="flex-1 py-4 bg-gray-800 text-white rounded-lg text-3xl hover:bg-gray-700 transition">
+                        —
+                    </button>
+                </div>
+            </div>
+            
+            <!-- Morse Alfabesi -->
+            <div class="bg-blue-50 p-4 rounded-lg mb-6">
+                <h4 class="font-semibold text-blue-800 mb-3">📖 Morse Alfabesi</h4>
+                <div class="grid grid-cols-4 sm:grid-cols-5 gap-2 text-sm font-mono">
+                    <div class="bg-white p-2 rounded text-center cursor-pointer hover:bg-blue-100" onclick="setMorsePassword('.-')"><span class="text-blue-600">A</span><br><span class="text-gray-600">.-</span></div>
+                    <div class="bg-white p-2 rounded text-center cursor-pointer hover:bg-blue-100" onclick="setMorsePassword('-...')"><span class="text-blue-600">B</span><br><span class="text-gray-600">-...</span></div>
+                    <div class="bg-white p-2 rounded text-center cursor-pointer hover:bg-blue-100" onclick="setMorsePassword('-.-.')"><span class="text-blue-600">C</span><br><span class="text-gray-600">-.-.</span></div>
+                    <div class="bg-white p-2 rounded text-center cursor-pointer hover:bg-blue-100" onclick="setMorsePassword('-..')"><span class="text-blue-600">D</span><br><span class="text-gray-600">-..</span></div>
+                    <div class="bg-white p-2 rounded text-center cursor-pointer hover:bg-blue-100" onclick="setMorsePassword('.')"><span class="text-blue-600">E</span><br><span class="text-gray-600">.</span></div>
+                    <div class="bg-white p-2 rounded text-center cursor-pointer hover:bg-blue-100" onclick="setMorsePassword('..-.')"><span class="text-blue-600">F</span><br><span class="text-gray-600">..-.</span></div>
+                    <div class="bg-white p-2 rounded text-center cursor-pointer hover:bg-blue-100" onclick="setMorsePassword('--.')"><span class="text-blue-600">G</span><br><span class="text-gray-600">--.</span></div>
+                    <div class="bg-white p-2 rounded text-center cursor-pointer hover:bg-blue-100" onclick="setMorsePassword('....')"><span class="text-blue-600">H</span><br><span class="text-gray-600">....</span></div>
+                    <div class="bg-white p-2 rounded text-center cursor-pointer hover:bg-blue-100" onclick="setMorsePassword('..')"><span class="text-blue-600">I</span><br><span class="text-gray-600">..</span></div>
+                    <div class="bg-white p-2 rounded text-center cursor-pointer hover:bg-blue-100" onclick="setMorsePassword('.---')"><span class="text-blue-600">J</span><br><span class="text-gray-600">.---</span></div>
+                    <div class="bg-white p-2 rounded text-center cursor-pointer hover:bg-blue-100" onclick="setMorsePassword('-.-')"><span class="text-blue-600">K</span><br><span class="text-gray-600">-.-</span></div>
+                    <div class="bg-white p-2 rounded text-center cursor-pointer hover:bg-blue-100" onclick="setMorsePassword('.-..')"><span class="text-blue-600">L</span><br><span class="text-gray-600">.-..</span></div>
+                    <div class="bg-white p-2 rounded text-center cursor-pointer hover:bg-blue-100" onclick="setMorsePassword('--')"><span class="text-blue-600">M</span><br><span class="text-gray-600">--</span></div>
+                    <div class="bg-white p-2 rounded text-center cursor-pointer hover:bg-blue-100" onclick="setMorsePassword('-.')"><span class="text-blue-600">N</span><br><span class="text-gray-600">-.</span></div>
+                    <div class="bg-white p-2 rounded text-center cursor-pointer hover:bg-blue-100" onclick="setMorsePassword('---')"><span class="text-blue-600">O</span><br><span class="text-gray-600">---</span></div>
+                    <div class="bg-white p-2 rounded text-center cursor-pointer hover:bg-blue-100" onclick="setMorsePassword('.--.')"><span class="text-blue-600">P</span><br><span class="text-gray-600">.--.</span></div>
+                    <div class="bg-white p-2 rounded text-center cursor-pointer hover:bg-blue-100" onclick="setMorsePassword('--.-')"><span class="text-blue-600">Q</span><br><span class="text-gray-600">--.-</span></div>
+                    <div class="bg-white p-2 rounded text-center cursor-pointer hover:bg-blue-100" onclick="setMorsePassword('.-.')"><span class="text-blue-600">R</span><br><span class="text-gray-600">.-.</span></div>
+                    <div class="bg-white p-2 rounded text-center cursor-pointer hover:bg-blue-100" onclick="setMorsePassword('...')"><span class="text-blue-600">S</span><br><span class="text-gray-600">...</span></div>
+                    <div class="bg-white p-2 rounded text-center cursor-pointer hover:bg-blue-100" onclick="setMorsePassword('-')"><span class="text-blue-600">T</span><br><span class="text-gray-600">-</span></div>
+                    <div class="bg-white p-2 rounded text-center cursor-pointer hover:bg-blue-100" onclick="setMorsePassword('..-')"><span class="text-blue-600">U</span><br><span class="text-gray-600">..-</span></div>
+                    <div class="bg-white p-2 rounded text-center cursor-pointer hover:bg-blue-100" onclick="setMorsePassword('...-')"><span class="text-blue-600">V</span><br><span class="text-gray-600">...-</span></div>
+                    <div class="bg-white p-2 rounded text-center cursor-pointer hover:bg-blue-100" onclick="setMorsePassword('.--')"><span class="text-blue-600">W</span><br><span class="text-gray-600">.--</span></div>
+                    <div class="bg-white p-2 rounded text-center cursor-pointer hover:bg-blue-100" onclick="setMorsePassword('-..-')"><span class="text-blue-600">X</span><br><span class="text-gray-600">-..-</span></div>
+                    <div class="bg-white p-2 rounded text-center cursor-pointer hover:bg-blue-100" onclick="setMorsePassword('-.--')"><span class="text-blue-600">Y</span><br><span class="text-gray-600">-.--</span></div>
+                    <div class="bg-white p-2 rounded text-center cursor-pointer hover:bg-blue-100" onclick="setMorsePassword('--..')"><span class="text-blue-600">Z</span><br><span class="text-gray-600">--..</span></div>
+                </div>
+                <div class="grid grid-cols-5 gap-2 mt-2 text-sm font-mono">
+                    <div class="bg-white p-2 rounded text-center cursor-pointer hover:bg-blue-100" onclick="setMorsePassword('.----')"><span class="text-blue-600">1</span><br><span class="text-gray-600">.----</span></div>
+                    <div class="bg-white p-2 rounded text-center cursor-pointer hover:bg-blue-100" onclick="setMorsePassword('..---')"><span class="text-blue-600">2</span><br><span class="text-gray-600">..---</span></div>
+                    <div class="bg-white p-2 rounded text-center cursor-pointer hover:bg-blue-100" onclick="setMorsePassword('...--')"><span class="text-blue-600">3</span><br><span class="text-gray-600">...--</span></div>
+                    <div class="bg-white p-2 rounded text-center cursor-pointer hover:bg-blue-100" onclick="setMorsePassword('....-')"><span class="text-blue-600">4</span><br><span class="text-gray-600">....-</span></div>
+                    <div class="bg-white p-2 rounded text-center cursor-pointer hover:bg-blue-100" onclick="setMorsePassword('.....')"><span class="text-blue-600">5</span><br><span class="text-gray-600">.....</span></div>
+                </div>
+            </div>
+            
+            <!-- Kaydet Butonu -->
+            <div class="flex gap-3">
+                <button onclick="saveMorsePassword()" 
+                        class="flex-1 px-4 py-3 bg-gradient-to-r from-purple-600 to-blue-600 text-white rounded-lg hover:from-purple-700 hover:to-blue-700 transition font-semibold">
+                    💾 Kaydet
+                </button>
+                <button onclick="closeMorseSettingsDialog()" 
+                        class="flex-1 px-4 py-3 bg-gray-300 text-gray-700 rounded-lg hover:bg-gray-400 transition font-semibold">
+                    İptal
+                </button>
             </div>
         </div>
     </div>

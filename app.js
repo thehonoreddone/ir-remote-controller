@@ -4,10 +4,30 @@ let currentRemoteId = null;
 let currentRemoteName = null;
 let buttons = {};
 let currentUser = null;
+let deviceLocked = true;
+let deviceLastActivity = 0;
+let timeoutInterval = null;
+const LOCK_TIMEOUT = 120000; // 2 dakika (Arduino ile aynı)
+
+// Morse alfabesi çevirisi
+const morseToChar = {
+    '.-': 'A', '-...': 'B', '-.-.': 'C', '-..': 'D', '.': 'E',
+    '..-.': 'F', '--.': 'G', '....': 'H', '..': 'I', '.---': 'J',
+    '-.-': 'K', '.-..': 'L', '--': 'M', '-.': 'N', '---': 'O',
+    '.--.': 'P', '--.-': 'Q', '.-.': 'R', '...': 'S', '-': 'T',
+    '..-': 'U', '...-': 'V', '.--': 'W', '-..-': 'X', '-.--': 'Y',
+    '--..': 'Z', '.----': '1', '..---': '2', '...--': '3', '....-': '4',
+    '.....': '5', '-....': '6', '--...': '7', '---..': '8', '----.': '9',
+    '-----': '0'
+};
+
+function getMorseChar(morse) {
+    return morseToChar[morse] || '?';
+}
 
 // Sayfa yüklendiğinde
 document.addEventListener('DOMContentLoaded', function() {
-    // Auth state listener - Opsiyonel (Database Rules açık olduğu için)
+    // Auth state listener - Giriş zorunlu
     auth.onAuthStateChanged((user) => {
         if (user) {
             currentUser = user;
@@ -18,14 +38,12 @@ document.addEventListener('DOMContentLoaded', function() {
             document.getElementById('logoutBtn').classList.remove('hidden');
             initializeApp();
         } else {
-            // Giriş yapmadan da kullanılabilir (Database Rules açık olduğu için)
+            // Giriş yapmadan kullanılamaz
             currentUser = null;
-            document.getElementById('authModal').classList.add('hidden');
-            document.getElementById('mainApp').classList.remove('hidden');
-            document.getElementById('userEmail').textContent = 'Misafir';
+            document.getElementById('authModal').classList.remove('hidden');
+            document.getElementById('mainApp').classList.add('hidden');
             document.getElementById('loginBtn').classList.remove('hidden');
             document.getElementById('logoutBtn').classList.add('hidden');
-            initializeApp();
         }
     });
 });
@@ -126,6 +144,8 @@ function initializeApp() {
     checkConnection();
     loadRemotes();
     setupStatusListener();
+    setupLockStatusListener();
+    loadMorsePassword();
 }
 
 // Bağlantı kontrolü - Firebase bağlantısını kontrol et
@@ -536,5 +556,306 @@ function sendCommand(command) {
         .catch((error) => {
             console.error('Komut gönderme hatası:', error);
             alert('❌ Komut gönderilemedi: ' + (error.message || 'Bilinmeyen hata'));
+        });
+}
+
+// ====== KİLİT SİSTEMİ FONKSİYONLARI ======
+
+// Kilit durumunu dinle
+function setupLockStatusListener() {
+    database.ref('/deviceStatus/' + DEVICE_ID).on('value', (snapshot) => {
+        const data = snapshot.val();
+        if (data) {
+            const wasLocked = deviceLocked;
+            deviceLocked = data.locked !== false;
+            deviceLastActivity = data.lastActivity || 0;
+            
+            // Uptime ve activity güncelle (timeout için)
+            if (data.uptime && data.lastActivity) {
+                lastKnownUptime = data.uptime;
+                lastKnownActivity = data.lastActivity;
+                localStartTime = Date.now();
+            }
+            
+            updateLockUI();
+            updateMorseInputDisplay(data.morseInput || '');
+            
+            // Kilit durumu değiştiğinde
+            if (wasLocked !== deviceLocked) {
+                if (!deviceLocked) {
+                    // Kilit açıldı - timeout göstergesini başlat
+                    startTimeoutDisplay();
+                } else {
+                    // Kilitlendi - timeout göstergesini durdur
+                    stopTimeoutDisplay();
+                }
+            }
+        }
+    });
+}
+
+// Canlı morse girişi gösterimi
+function updateMorseInputDisplay(morseInput) {
+    const display = document.getElementById('morseInputDisplay');
+    const status = document.getElementById('morseStatus');
+    
+    if (morseInput && morseInput.length > 0) {
+        // Noktaları • ve çizgileri — olarak göster
+        const formattedMorse = morseInput.replace(/\./g, '•').replace(/-/g, '—');
+        display.innerHTML = `<span class="text-green-400">${formattedMorse}</span>`;
+        status.textContent = 'Giriş yapılıyor...';
+        status.className = 'text-yellow-400 text-xs animate-pulse';
+    } else {
+        display.innerHTML = '<span class="text-gray-600">-</span>';
+        status.textContent = deviceLocked ? 'Şifre bekleniyor...' : 'Sistem açık';
+        status.className = deviceLocked ? 'text-yellow-400 text-xs' : 'text-green-400 text-xs';
+    }
+}
+
+// Timeout göstergesini başlat
+let lastKnownUptime = 0;
+let lastKnownActivity = 0;
+let localStartTime = 0;
+
+function startTimeoutDisplay() {
+    const timeoutBar = document.getElementById('timeoutBar');
+    const timeoutProgress = document.getElementById('timeoutProgress');
+    const timeoutText = document.getElementById('timeoutText');
+    
+    if (timeoutBar) {
+        timeoutBar.classList.remove('hidden');
+    }
+    
+    // Mevcut interval'ı temizle
+    if (timeoutInterval) {
+        clearInterval(timeoutInterval);
+    }
+    
+    // İlk veriyi al
+    database.ref('/deviceStatus/' + DEVICE_ID).once('value', (snapshot) => {
+        const data = snapshot.val();
+        if (data && data.uptime && data.lastActivity) {
+            lastKnownUptime = data.uptime;
+            lastKnownActivity = data.lastActivity;
+            localStartTime = Date.now();
+        }
+    });
+    
+    timeoutInterval = setInterval(() => {
+        if (deviceLocked) {
+            stopTimeoutDisplay();
+            return;
+        }
+        
+        // Yerel zamana göre hesapla (daha akıcı)
+        const localElapsed = Date.now() - localStartTime;
+        const estimatedUptime = lastKnownUptime + localElapsed;
+        const elapsed = estimatedUptime - lastKnownActivity;
+        const remaining = Math.max(0, LOCK_TIMEOUT - elapsed);
+        const percentage = (remaining / LOCK_TIMEOUT) * 100;
+        
+        const minutes = Math.floor(remaining / 60000);
+        const seconds = Math.floor((remaining % 60000) / 1000);
+        
+        if (timeoutProgress) {
+            timeoutProgress.style.width = percentage + '%';
+            
+            // Renk değişimi
+            if (percentage > 50) {
+                timeoutProgress.className = 'bg-gradient-to-r from-green-500 to-green-400 h-2 rounded-full transition-all duration-500';
+            } else if (percentage > 25) {
+                timeoutProgress.className = 'bg-gradient-to-r from-yellow-500 to-yellow-400 h-2 rounded-full transition-all duration-500';
+            } else {
+                timeoutProgress.className = 'bg-gradient-to-r from-red-500 to-red-400 h-2 rounded-full transition-all duration-500 animate-pulse';
+            }
+        }
+        
+        if (timeoutText) {
+            timeoutText.textContent = `${minutes}:${seconds.toString().padStart(2, '0')}`;
+        }
+        
+        // Kilitlenmeye yaklaştıysa (10 saniye kala) veriyi güncelle
+        if (remaining < 10000 || remaining % 10000 < 1000) {
+            database.ref('/deviceStatus/' + DEVICE_ID).once('value', (snapshot) => {
+                const data = snapshot.val();
+                if (data && data.uptime && data.lastActivity) {
+                    lastKnownUptime = data.uptime;
+                    lastKnownActivity = data.lastActivity;
+                    localStartTime = Date.now();
+                }
+            });
+        }
+    }, 500); // Daha akıcı güncelleme
+}
+
+// Timeout göstergesini durdur
+function stopTimeoutDisplay() {
+    const timeoutBar = document.getElementById('timeoutBar');
+    if (timeoutBar) {
+        timeoutBar.classList.add('hidden');
+    }
+    if (timeoutInterval) {
+        clearInterval(timeoutInterval);
+        timeoutInterval = null;
+    }
+}
+
+// Kilit UI'ını güncelle
+function updateLockUI() {
+    const lockIcon = document.getElementById('lockIcon');
+    const lockStatusText = document.getElementById('lockStatusText');
+    const unlockBtn = document.getElementById('unlockBtn');
+    const lockBtn = document.getElementById('lockBtn');
+    const lastActivityText = document.getElementById('lastActivityText');
+    const morseStatus = document.getElementById('morseStatus');
+    
+    if (deviceLocked) {
+        lockIcon.textContent = '🔒';
+        lockStatusText.textContent = 'Cihaz Kilitli';
+        lockStatusText.className = 'text-red-600 font-semibold';
+        unlockBtn.classList.remove('hidden');
+        lockBtn.classList.add('hidden');
+        
+        if (lastActivityText) {
+            lastActivityText.textContent = 'Kilit açmak için morse şifresi girin';
+        }
+    } else {
+        lockIcon.textContent = '🔓';
+        lockStatusText.textContent = 'Cihaz Açık';
+        lockStatusText.className = 'text-green-600 font-semibold';
+        unlockBtn.classList.add('hidden');
+        lockBtn.classList.remove('hidden');
+        
+        if (lastActivityText) {
+            lastActivityText.textContent = '2 dakika işlemsizlikte otomatik kilitlenir';
+        }
+    }
+}
+
+// Kilidi aç
+function unlockDevice() {
+    console.log('Kilit açma komutu gönderiliyor...');
+    database.ref('/unlock/' + DEVICE_ID).set({
+        unlock: true,
+        handled: false,
+        timestamp: Date.now()
+    }).then(() => {
+        console.log('✅ Kilit açma komutu Firebase\'e gönderildi');
+        alert('🔓 Kilit açma komutu gönderildi! Cihaz 2 saniye içinde açılacak.');
+    }).catch((error) => {
+        console.error('Kilit açma hatası:', error);
+        alert('Hata: ' + error.message);
+    });
+}
+
+// Kilitle
+function lockDevice() {
+    console.log('Kilitleme komutu gönderiliyor...');
+    database.ref('/lockCommand/' + DEVICE_ID).set({
+        lock: true,
+        handled: false,
+        timestamp: Date.now()
+    }).then(() => {
+        console.log('✅ Kilitleme komutu Firebase\'e gönderildi');
+        alert('🔒 Kilitleme komutu gönderildi!');
+    }).catch((error) => {
+        console.error('Kilitleme hatası:', error);
+        alert('Hata: ' + error.message);
+    });
+}
+
+// Morse şifresini yükle
+function loadMorsePassword() {
+    database.ref('/settings/' + DEVICE_ID + '/morsePassword').on('value', (snapshot) => {
+        const password = snapshot.val();
+        if (password) {
+            const currentPasswordEl = document.getElementById('currentMorsePassword');
+            const currentCharEl = document.getElementById('currentMorseChar');
+            
+            if (currentPasswordEl) {
+                // Noktaları • ve çizgileri — olarak göster
+                const formattedPassword = password.replace(/\./g, '•').replace(/-/g, '—');
+                currentPasswordEl.textContent = formattedPassword;
+            }
+            
+            if (currentCharEl) {
+                const char = getMorseChar(password);
+                currentCharEl.textContent = char !== '?' ? `= ${char}` : '(Özel kombinasyon)';
+            }
+        }
+    });
+}
+
+// Morse ayarları dialogu
+function showMorseSettingsDialog() {
+    document.getElementById('morseSettingsDialog').classList.remove('hidden');
+    document.getElementById('newMorsePassword').value = '';
+    updateMorsePreview();
+}
+
+function closeMorseSettingsDialog() {
+    document.getElementById('morseSettingsDialog').classList.add('hidden');
+}
+
+// Morse önizleme güncelle
+function updateMorsePreview() {
+    const input = document.getElementById('newMorsePassword').value;
+    const preview = document.getElementById('newMorsePreview');
+    
+    if (input && input.length > 0) {
+        const char = getMorseChar(input);
+        const formatted = input.replace(/\./g, '•').replace(/-/g, '—');
+        preview.textContent = `Önizleme: ${formatted} ${char !== '?' ? `(= ${char})` : '(Özel kombinasyon)'}`;
+    } else {
+        preview.textContent = 'Önizleme: -';
+    }
+}
+
+// Morse karakteri ekle
+function addMorseChar(char) {
+    const input = document.getElementById('newMorsePassword');
+    input.value += char;
+    updateMorsePreview();
+}
+
+// Morse girişini temizle
+function clearMorseInput() {
+    document.getElementById('newMorsePassword').value = '';
+    updateMorsePreview();
+}
+
+// Morse şifresini ayarla (alfabeden seçim)
+function setMorsePassword(morse) {
+    document.getElementById('newMorsePassword').value = morse;
+    updateMorsePreview();
+}
+
+// Morse şifresini kaydet
+function saveMorsePassword() {
+    const newPassword = document.getElementById('newMorsePassword').value.trim();
+    
+    // Sadece . ve - karakterlerine izin ver
+    if (!/^[.-]+$/.test(newPassword)) {
+        alert('Şifre sadece . (nokta) ve - (çizgi) içerebilir!');
+        return;
+    }
+    
+    if (newPassword.length < 1) {
+        alert('Şifre en az 1 karakter olmalıdır!');
+        return;
+    }
+    
+    if (newPassword.length > 10) {
+        alert('Şifre en fazla 10 karakter olabilir!');
+        return;
+    }
+    
+    database.ref('/settings/' + DEVICE_ID + '/morsePassword').set(newPassword)
+        .then(() => {
+            alert('✅ Morse şifresi güncellendi!\n\nYeni şifre: ' + newPassword.replace(/\./g, '•').replace(/-/g, '—'));
+            closeMorseSettingsDialog();
+        })
+        .catch((error) => {
+            alert('Hata: ' + error.message);
         });
 }
