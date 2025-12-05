@@ -324,7 +324,7 @@ void processMorseButton() {
   if (lastBtnState == LOW && btnState == HIGH) {
     unsigned long duration = now - btnDownTime;
 
-    if (duration > 30) {  // Debounce: 30ms'den uzun basışları say
+    if (duration > 30) {  // Debounce
       if (duration < SHORT_PRESS) {
         morseInput += ".";
         Serial.print(".");
@@ -345,27 +345,45 @@ void processMorseButton() {
     Serial.println();
 
     if (morseInput == morsePassword) {
-      systemLocked = !systemLocked;
+    systemLocked = !systemLocked;
 
-      if (systemLocked) {
-        Serial.println("════════════════════════");
-        Serial.println("   🔒 SİSTEM KİLİTLİ");
-        Serial.println("════════════════════════");
-      } else {
-        Serial.println("════════════════════════");
-        Serial.println("   🔓 SİSTEM AÇIK");
-        Serial.println("════════════════════════");
-      }
-
-      updateFirebaseLockStatus();
+    if (systemLocked) {
+      Serial.println("════════════════════════");
+      Serial.println("   🔒 SİSTEM KİLİTLİ");
+      Serial.println("════════════════════════");
     } else {
+      Serial.println("════════════════════════");
+      Serial.println("   🔓 SİSTEM AÇIK");
+      Serial.println("════════════════════════");
+    }
+
+    // 🚀 Kilit durumunu güncelle (Web arayüzü ve Firebase doğru görsün)
+    updateFirebaseLockStatus();
+
+    // ❗ PUT değildi → PATCH kullandık. Bu sadece locked alanını günceller
+    firebasePATCH("deviceStatus/" + String(DEVICE_ID),
+                  "{\"locked\":" + String(systemLocked ? "true" : "false") + "}");
+
+    // Reset
+    morseInput = "";
+    waitingForTimeout = false;
+    lastBtnState = HIGH;
+    btnDownTime = 0;
+    lastInputTime = 0;
+
+    return;
+}
+ 
+    else {
       Serial.println("❌ Yanlış şifre: " + morseInput);
       Serial.println("   Doğru şifre: " + morsePassword);
     }
 
+    // Hatalı girişte sadece morseInput sıfırlanır
     morseInput = "";
   }
 }
+
 
 // ==================== SERİ KOMUTLAR ====================
 void processSerialCommand() {
