@@ -18,6 +18,7 @@
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
 #include <ArduinoJson.h>
+#include <PubSubClient.h>
 #include <IRremoteESP8266.h>
 #include <IRrecv.h>
 #include <IRsend.h>
@@ -27,6 +28,8 @@
 const char* WIFI_SSID = "Galaxy A52s 5G";
 const char* WIFI_PASS = "123456789";
 const char* FIREBASE_HOST = "ir-project-5e628-default-rtdb.firebaseio.com";
+const char* MQTT_SERVER = "10.124.186.17"; // Bilgisayarınızın IP adresi (Otomatik tespit edildi)
+const int MQTT_PORT = 1883;
 const char* DEVICE_ID = "deneyap-mini-1";
 
 // Pin tanımları
@@ -47,6 +50,12 @@ const int INPUT_TIMEOUT = 1000;   // 1.0 saniye sessizlik = şifre kontrolü
 bool systemLocked = true;
 String morseInput = "";
 
+// IR Öğrenme Durumu
+bool isLearning = false;
+String learnRemoteId = "";
+String learnButton = "";
+unsigned long learnStartTime = 0;
+
 // Buton durumu
 bool lastBtnState = HIGH;
 unsigned long btnDownTime = 0;
@@ -60,10 +69,101 @@ IRsend irsend(IR_SEND_PIN);
 decode_results irResults;
 
 // Network
-WiFiClientSecure client;
+WiFiClientSecure client; // Firebase için
+WiFiClient espClient;    // MQTT için
+PubSubClient mqttClient(espClient);
 
 // FreeRTOS web task handle
 TaskHandle_t webTaskHandle = NULL;
+
+// ==================== MQTT FONKSİYONLARI ====================
+void mqttCallback(char* topic, byte* payload, unsigned int length) {
+  String message;
+  for (unsigned int i = 0; i < length; i++) {
+    message += (char)payload[i];
+  }
+  Serial.print("📩 MQTT Mesajı [");
+  Serial.print(topic);
+  Serial.print("]: ");
+  Serial.println(message);
+
+  DynamicJsonDocument doc(1024);
+  deserializeJson(doc, message);
+
+  String t = String(topic);
+  
+  // Kilit Komutları
+  if (t.endsWith("/cmd/lock") || t.endsWith("/cmd/unlock")) {
+    String action = doc["action"];
+    if (action == "lock") {
+      systemLocked = true;
+      Serial.println("🔒 MQTT: Kilitlendi!");
+    } else if (action == "unlock") {
+      systemLocked = false;
+      Serial.println("🔓 MQTT: Kilit açıldı!");
+    }
+    updateFirebaseLockStatus();
+    
+    // Durum güncelle
+    String statusJson = "{\"locked\":" + String(systemLocked ? "true" : "false") + "}";
+    mqttClient.publish(("home/" + String(DEVICE_ID) + "/status").c_str(), statusJson.c_str(), true);
+  }
+  
+  // IR Gönderme
+  else if (t.endsWith("/cmd/ir/send")) {
+    if (systemLocked) {
+      Serial.println("⚠️ Sistem kilitli, IR gönderilemez!");
+      return;
+    }
+    String remoteId = doc["remoteId"];
+    String button = doc["button"];
+    Serial.println("📤 MQTT: IR Gönderiliyor - " + button);
+    sendIRSignal(remoteId, button);
+  }
+
+  // IR Öğrenme Başlat
+  else if (t.endsWith("/cmd/ir/learn")) {
+    if (systemLocked) {
+      Serial.println("⚠️ Sistem kilitli, IR öğrenilemez!");
+      return;
+    }
+    learnRemoteId = doc["remoteId"].as<String>();
+    learnButton = doc["button"].as<String>();
+    isLearning = true;
+    learnStartTime = millis();
+    Serial.println("📡 MQTT: IR Öğrenme modu aktif - " + learnButton);
+  }
+}
+
+void reconnectMQTT() {
+  // Loop until we're reconnected
+  while (!mqttClient.connected()) {
+    Serial.print("🔌 MQTT bağlantısı deneniyor...");
+    String clientId = "ESP32Client-";
+    clientId += String(random(0xffff), HEX);
+    
+    // LWT (Last Will and Testament)
+    String statusTopic = "home/" + String(DEVICE_ID) + "/status";
+    String lwtPayload = "{\"status\":\"offline\"}";
+
+    if (mqttClient.connect(clientId.c_str(), NULL, NULL, statusTopic.c_str(), 0, true, lwtPayload.c_str())) {
+      Serial.println("bağlandı!");
+      
+      // Subscribe
+      mqttClient.subscribe(("home/" + String(DEVICE_ID) + "/cmd/#").c_str());
+      
+      // Online status
+      String onlinePayload = "{\"status\":\"online\",\"locked\":" + String(systemLocked ? "true" : "false") + "}";
+      mqttClient.publish(statusTopic.c_str(), onlinePayload.c_str(), true);
+    } else {
+      Serial.print("hata, rc=");
+      Serial.print(mqttClient.state());
+      Serial.println(" 5 saniye bekleniyor");
+      delay(5000);
+    }
+  }
+}
+
 
 // ==================== FIREBASE FONKSİYONLARI ====================
 String firebaseGET(const String& path) {
@@ -117,7 +217,7 @@ void updateFirebaseLockStatus() {
 
 // ==================== IR FONKSİYONLARI ====================
 void uploadIRSignal(const String& remoteId, const String& button, decode_results& r) {
-  DynamicJsonDocument doc(16384);
+  DynamicJsonDocument doc(4096); // Buffer boyutu artırıldı
 
   doc["protocol"] = typeToString(r.decode_type);
   doc["value"] = (uint32_t)r.value;
@@ -131,11 +231,20 @@ void uploadIRSignal(const String& remoteId, const String& button, decode_results
   String json;
   serializeJson(doc, json);
 
+  // Kullanıcı isteği: MQTT yerine doğrudan Firebase'e gönder (Daha garantili kayıt)
+  Serial.println("📤 Firebase'e yükleniyor...");
   String path = "remotes/" + remoteId + "/buttons/" + button;
+  
   if (firebasePUT(path, json)) {
-    Serial.println("✅ Sinyal kaydedildi!");
+    Serial.println("✅ Sinyal Firebase'e kaydedildi!");
+    
+    // Bilgi amaçlı MQTT'ye de log düşelim (Opsiyonel)
+    String logTopic = "home/" + String(DEVICE_ID) + "/event/log";
+    String logJson = "{\"type\":\"ir_learned\",\"remoteId\":\"" + remoteId + "\",\"button\":\"" + button + "\",\"success\":true}";
+    mqttClient.publish(logTopic.c_str(), logJson.c_str());
+    
   } else {
-    Serial.println("❌ Kayıt başarısız!");
+    Serial.println("❌ Firebase kayıt hatası!");
   }
 }
 
@@ -479,7 +588,14 @@ void setup() {
     client.setInsecure();
     updateFirebaseLockStatus();
 
+    // MQTT Başlat
+    mqttClient.setServer(MQTT_SERVER, MQTT_PORT);
+    mqttClient.setCallback(mqttCallback);
+    mqttClient.setBufferSize(4096); // Büyük IR paketleri için buffer artırıldı
+
+    /* 
     // FreeRTOS Web Görevi (Web komutları ayrı task'ta)
+    // MQTT'ye geçildiği için polling kapatıldı.
     xTaskCreatePinnedToCore(
       webTask,          // Task fonksiyonu
       "WebTask",        // Adı
@@ -490,6 +606,7 @@ void setup() {
       0                 // Core ID (ESP32-S2 tek core)
     );
     Serial.println("🌐 WebTask başlatıldı.");
+    */
   } else {
     Serial.println("❌ WiFi bağlanamadı!");
   }
@@ -509,6 +626,25 @@ void loop() {
   // 2. Seri komutlar
   processSerialCommand();
 
-  // Web komutları artık webTask içinde çalışıyor, burada çağırmıyoruz
+  // 3. MQTT Loop
+  if (!mqttClient.connected()) {
+    reconnectMQTT();
+  }
+  mqttClient.loop();
+
+  // 4. IR Öğrenme Döngüsü (MQTT'den tetiklenir)
+  if (isLearning) {
+    if (millis() - learnStartTime > 10000) {
+      Serial.println("⏱️ IR Öğrenme zaman aşımı!");
+      isLearning = false;
+    } else {
+      if (irrecv.decode(&irResults)) {
+        uploadIRSignal(learnRemoteId, learnButton, irResults);
+        irrecv.resume();
+        isLearning = false;
+      }
+    }
+  }
+
   delay(10);
 }

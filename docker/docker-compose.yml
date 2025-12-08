@@ -1,0 +1,39 @@
+version: '3.8'
+
+services:
+  # Mosquitto MQTT Broker
+  mosquitto:
+    image: eclipse-mosquitto:latest
+    container_name: ir-mqtt-broker
+    ports:
+      - "1883:1883"   # MQTT TCP
+      - "9001:9001"   # MQTT WebSocket
+    volumes:
+      - ./mosquitto/config:/mosquitto/config
+      - ./mosquitto/data:/mosquitto/data
+      - ./mosquitto/log:/mosquitto/log
+    restart: unless-stopped
+    networks:
+      - ir-network
+
+  # Node.js Bridge (MQTT <-> Firebase)
+  bridge:
+    build: ./bridge
+    container_name: ir-mqtt-bridge
+    depends_on:
+      - mosquitto
+    environment:
+      - MQTT_BROKER_URL=mqtt://mosquitto:1883
+      - MQTT_USERNAME=bridge_service
+      - MQTT_PASSWORD=bridge_secret_password
+      - FIREBASE_PROJECT_ID=ir-project-5e628
+      - NODE_ENV=development
+    volumes:
+      - ./bridge/serviceAccountKey.json:/app/serviceAccountKey.json:ro
+    restart: unless-stopped
+    networks:
+      - ir-network
+
+networks:
+  ir-network:
+    driver: bridge
