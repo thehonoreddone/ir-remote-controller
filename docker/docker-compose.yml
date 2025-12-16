@@ -16,6 +16,20 @@ services:
     networks:
       - ir-network
 
+  nginx:
+    image: nginx:latest
+    container_name: ir-nginx-proxy
+    ports:
+      - "8080:80"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./nginx/html:/usr/share/nginx/html:ro
+    depends_on:
+      - bridge
+    restart: unless-stopped
+    networks:
+      - ir-network
+
   # Node.js Bridge (MQTT <-> Firebase)
   bridge:
     build: ./bridge

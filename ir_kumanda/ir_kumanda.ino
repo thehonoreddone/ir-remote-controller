@@ -28,7 +28,7 @@
 const char* WIFI_SSID = "Galaxy A52s 5G";
 const char* WIFI_PASS = "123456789";
 const char* FIREBASE_HOST = "ir-project-5e628-default-rtdb.firebaseio.com";
-const char* MQTT_SERVER = "10.124.186.17"; // Bilgisayarınızın IP adresi (Otomatik tespit edildi)
+const char* MQTT_SERVER = "10.63.149.17";
 const int MQTT_PORT = 1883;
 const char* DEVICE_ID = "deneyap-mini-1";
 
