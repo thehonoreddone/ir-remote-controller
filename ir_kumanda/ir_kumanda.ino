@@ -36,6 +36,7 @@ const char* DEVICE_ID = "deneyap-mini-1";
 const uint8_t IR_RECV_PIN = A1;
 const uint8_t IR_SEND_PIN = A2;
 const uint8_t BUTTON_PIN = 0;  // BOOT butonu
+const uint8_t LED_PIN = 35;    // Deneyap Mini V2 dahili LED (GPIO35)
 
 // ==================== MORSE AYARLARI ====================
 // Daha kolay giriş için:
@@ -62,6 +63,18 @@ unsigned long btnDownTime = 0;
 unsigned long lastInputTime = 0;
 bool waitingForTimeout = false;
 
+// Fiziksel Buton IR Modu
+// Çift tıklama = öğrenme, uzun basış (>=1500ms) = gönderme
+bool physicalLearnMode = false;
+unsigned long physicalLearnStart = 0;
+String lastLearnedRemoteId = "fiziksel";
+String lastLearnedButton = "buton1";
+bool hasLearnedSignal = false;
+unsigned long lastClickTime = 0;
+int clickCount = 0;
+const int DOUBLE_CLICK_TIME = 400;  // Çift tıklama için max süre (ms)
+const int LONG_PRESS_TIME = 1500;   // Uzun basış süresi (ms)
+
 // IR
 #define RAW_BUF_SIZE 1024
 IRrecv irrecv(IR_RECV_PIN, RAW_BUF_SIZE, 200);
@@ -75,6 +88,44 @@ PubSubClient mqttClient(espClient);
 
 // FreeRTOS web task handle
 TaskHandle_t webTaskHandle = NULL;
+
+// ==================== LED FONKSİYONLARI ====================
+// LED'i belirli sayıda ve sürede yakıp söndür
+void blinkLED(int times, int onTime, int offTime) {
+  for (int i = 0; i < times; i++) {
+    digitalWrite(LED_PIN, HIGH);
+    delay(onTime);
+    digitalWrite(LED_PIN, LOW);
+    if (i < times - 1) delay(offTime);
+  }
+}
+
+// Komut alındığında LED geri bildirimi
+void ledCommandReceived() {
+  blinkLED(2, 100, 100);  // 2 kez kısa yanıp söner
+}
+
+// Komut gönderildiğinde LED geri bildirimi  
+void ledCommandSent() {
+  blinkLED(3, 50, 50);    // 3 kez çok kısa yanıp söner
+}
+
+// IR öğrenme moduna girdiğinde
+void ledLearningMode() {
+  blinkLED(5, 100, 100);  // 5 kez yanıp söner
+}
+
+// Başarılı işlem
+void ledSuccess() {
+  digitalWrite(LED_PIN, HIGH);
+  delay(500);
+  digitalWrite(LED_PIN, LOW);
+}
+
+// Hata durumu
+void ledError() {
+  blinkLED(10, 50, 50);   // Hızlı 10 kez yanıp söner
+}
 
 // ==================== MQTT FONKSİYONLARI ====================
 void mqttCallback(char* topic, byte* payload, unsigned int length) {
@@ -94,6 +145,7 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
   
   // Kilit Komutları
   if (t.endsWith("/cmd/lock") || t.endsWith("/cmd/unlock")) {
+    ledCommandReceived();  // LED geri bildirimi
     String action = doc["action"];
     if (action == "lock") {
       systemLocked = true;
@@ -103,6 +155,7 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
       Serial.println("🔓 MQTT: Kilit açıldı!");
     }
     updateFirebaseLockStatus();
+    ledSuccess();  // Başarılı işlem LED'i
     
     // Durum güncelle
     String statusJson = "{\"locked\":" + String(systemLocked ? "true" : "false") + "}";
@@ -113,8 +166,10 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
   else if (t.endsWith("/cmd/ir/send")) {
     if (systemLocked) {
       Serial.println("⚠️ Sistem kilitli, IR gönderilemez!");
+      ledError();
       return;
     }
+    ledCommandReceived();  // LED geri bildirimi
     String remoteId = doc["remoteId"];
     String button = doc["button"];
     Serial.println("📤 MQTT: IR Gönderiliyor - " + button);
@@ -125,8 +180,10 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
   else if (t.endsWith("/cmd/ir/learn")) {
     if (systemLocked) {
       Serial.println("⚠️ Sistem kilitli, IR öğrenilemez!");
+      ledError();
       return;
     }
+    ledLearningMode();  // Öğrenme modu LED bildirimi
     learnRemoteId = doc["remoteId"].as<String>();
     learnButton = doc["button"].as<String>();
     isLearning = true;
@@ -237,6 +294,7 @@ void uploadIRSignal(const String& remoteId, const String& button, decode_results
   
   if (firebasePUT(path, json)) {
     Serial.println("✅ Sinyal Firebase'e kaydedildi!");
+    ledSuccess();  // Başarılı kayıt LED bildirimi
     
     // Bilgi amaçlı MQTT'ye de log düşelim (Opsiyonel)
     String logTopic = "home/" + String(DEVICE_ID) + "/event/log";
@@ -245,6 +303,7 @@ void uploadIRSignal(const String& remoteId, const String& button, decode_results
     
   } else {
     Serial.println("❌ Firebase kayıt hatası!");
+    ledError();  // Hata LED bildirimi
   }
 }
 
@@ -323,7 +382,13 @@ void sendIRSignal(const String& remoteId, const String& button) {
   delay(50);
   irrecv.enableIRIn();
 
-  Serial.println(sent ? "✅ Gönderildi!" : "❌ Gönderilemedi!");
+  if (sent) {
+    Serial.println("✅ Gönderildi!");
+    ledCommandSent();  // Gönderim başarılı LED bildirimi
+  } else {
+    Serial.println("❌ Gönderilemedi!");
+    ledError();  // Hata LED bildirimi
+  }
 }
 
 // ==================== WEB KOMUTLARI (AYRI TASK’TA ÇALIŞACAK) ====================
@@ -424,6 +489,93 @@ void processMorseButton() {
   bool btnState = digitalRead(BUTTON_PIN);
   unsigned long now = millis();
 
+  // ==================== SİSTEM AÇIKKEN: FİZİKSEL IR KONTROLÜ ====================
+  // Sistem açıkken buton morse yerine IR kontrolü için kullanılır
+  // Çift tıklama = IR öğrenme, Uzun basış (>=1.5sn) = Son sinyali gönder
+  if (!systemLocked) {
+    // Fiziksel öğrenme modu aktifse IR sinyali bekle
+    if (physicalLearnMode) {
+      // LED yavaşça yanıp sönsün (öğrenme bekliyor)
+      if ((now / 500) % 2 == 0) {
+        digitalWrite(LED_PIN, HIGH);
+      } else {
+        digitalWrite(LED_PIN, LOW);
+      }
+      
+      // 15 saniye zaman aşımı
+      if (now - physicalLearnStart > 15000) {
+        physicalLearnMode = false;
+        digitalWrite(LED_PIN, LOW);
+        Serial.println("⏱️ Fiziksel öğrenme zaman aşımı!");
+        ledError();
+      }
+      
+      // Herhangi bir basış öğrenmeyi iptal eder
+      if (lastBtnState == HIGH && btnState == LOW) {
+        physicalLearnMode = false;
+        digitalWrite(LED_PIN, LOW);
+        Serial.println("❌ Fiziksel öğrenme iptal edildi.");
+      }
+      
+      lastBtnState = btnState;
+      return;  // Morse işleme
+    }
+    
+    // Buton basıldı - zaman kaydet
+    if (lastBtnState == HIGH && btnState == LOW) {
+      btnDownTime = now;
+    }
+    
+    // Buton bırakıldı
+    if (lastBtnState == LOW && btnState == HIGH) {
+      unsigned long duration = now - btnDownTime;
+      
+      // Uzun basış kontrolü (>= 1.5 saniye) = IR Gönder
+      if (duration >= LONG_PRESS_TIME) {
+        if (hasLearnedSignal) {
+          Serial.println("📤 Fiziksel: Son öğrenilen sinyal gönderiliyor...");
+          ledCommandSent();
+          sendIRSignal(lastLearnedRemoteId, lastLearnedButton);
+        } else {
+          Serial.println("⚠️ Henüz öğrenilmiş sinyal yok!");
+          ledError();
+        }
+        clickCount = 0;
+        lastClickTime = 0;
+      }
+      // Kısa basış - tıklama sayacı
+      else if (duration > 30) {  // Debounce
+        // Çift tıklama kontrolü
+        if (now - lastClickTime < DOUBLE_CLICK_TIME) {
+          clickCount++;
+        } else {
+          clickCount = 1;
+        }
+        lastClickTime = now;
+        
+        // Çift tıklama = IR Öğrenme
+        if (clickCount >= 2) {
+          Serial.println("\n════════════════════════════════════");
+          Serial.println("  📡 FİZİKSEL IR ÖĞRENME MODU");
+          Serial.println("  Kumandanın butonuna basın...");
+          Serial.println("  (15 saniye içinde veya iptal için butona bas)");
+          Serial.println("════════════════════════════════════");
+          
+          physicalLearnMode = true;
+          physicalLearnStart = now;
+          ledLearningMode();
+          
+          clickCount = 0;
+          lastClickTime = 0;
+        }
+      }
+    }
+    
+    lastBtnState = btnState;
+    return;  // Sistem açıkken morse işleme
+  }
+  
+  // ==================== SİSTEM KİLİTLİYKEN: MORSE ŞİFRESİ ====================
   // Buton basıldı (HIGH -> LOW)
   if (lastBtnState == HIGH && btnState == LOW) {
     btnDownTime = now;
@@ -465,6 +617,9 @@ void processMorseButton() {
       Serial.println("   🔓 SİSTEM AÇIK");
       Serial.println("════════════════════════");
     }
+    
+    // LED geri bildirimi - Kilit durumu değişti
+    ledSuccess();
 
     // 🚀 Kilit durumunu güncelle (Web arayüzü ve Firebase doğru görsün)
     updateFirebaseLockStatus();
@@ -486,6 +641,7 @@ void processMorseButton() {
     else {
       Serial.println("❌ Yanlış şifre: " + morseInput);
       Serial.println("   Doğru şifre: " + morsePassword);
+      ledError();  // Yanlış şifre LED bildirimi
     }
 
     // Hatalı girişte sadece morseInput sıfırlanır
@@ -566,6 +722,10 @@ void setup() {
 
   // Buton
   pinMode(BUTTON_PIN, INPUT_PULLUP);
+  
+  // LED - Görsel geri bildirim için
+  pinMode(LED_PIN, OUTPUT);
+  digitalWrite(LED_PIN, LOW);
 
   // IR
   irsend.begin();
@@ -616,7 +776,18 @@ void setup() {
   Serial.println("   • Kısa basış (<300ms) = nokta (.)");
   Serial.println("   • Uzun basış (>=300ms) = çizgi (-)");
   Serial.println("   • 1.0 sn bekle = şifre kontrolü");
-  Serial.println("🌐 Web kontrol: 10 sn aralıklarla (ayrı task)\n");
+  Serial.println("\n🎮 Fiziksel IR Kontrolü (Kilit açıkken):");
+  Serial.println("   • Çift tıklama = IR Öğrenme modu");
+  Serial.println("   • Uzun basış (1.5sn+) = Son sinyali gönder");
+  Serial.println("\n💡 LED Bildirimleri:");
+  Serial.println("   • 2x kısa = Komut alındı");
+  Serial.println("   • 3x hızlı = Komut gönderildi");
+  Serial.println("   • 5x = Öğrenme modu");
+  Serial.println("   • Uzun yanma = Başarılı");
+  Serial.println("   • 10x hızlı = Hata\n");
+  
+  // Başlangıç LED gösterimi
+  blinkLED(3, 100, 100);
 }
 
 void loop() {
@@ -637,12 +808,34 @@ void loop() {
     if (millis() - learnStartTime > 10000) {
       Serial.println("⏱️ IR Öğrenme zaman aşımı!");
       isLearning = false;
+      ledError();
     } else {
       if (irrecv.decode(&irResults)) {
         uploadIRSignal(learnRemoteId, learnButton, irResults);
         irrecv.resume();
         isLearning = false;
       }
+    }
+  }
+
+  // 5. Fiziksel IR Öğrenme Döngüsü (Butondan tetiklenir)
+  if (physicalLearnMode) {
+    if (irrecv.decode(&irResults)) {
+      Serial.println("✅ Fiziksel: Sinyal algılandı!");
+      
+      // Sinyali Firebase'e kaydet
+      uploadIRSignal(lastLearnedRemoteId, lastLearnedButton, irResults);
+      irrecv.resume();
+      
+      // Son öğrenilen sinyal olarak işaretle
+      hasLearnedSignal = true;
+      physicalLearnMode = false;
+      digitalWrite(LED_PIN, LOW);
+      
+      Serial.println("════════════════════════════════════");
+      Serial.println("  ✅ SİNYAL ÖĞRENİLDİ!");
+      Serial.println("  Göndermek için: Uzun basış (1.5sn+)");
+      Serial.println("════════════════════════════════════\n");
     }
   }
 
