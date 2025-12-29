@@ -17,13 +17,12 @@ services:
       - ir-network
 
   nginx:
-    image: nginx:latest
-    container_name: ir-nginx-proxy
+    build:
+      context: ../ir-remote-react
+      dockerfile: Dockerfile
+    container_name: ir-frontend
     ports:
       - "8080:80"
-    volumes:
-      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
-      - ./nginx/html:/usr/share/nginx/html:ro
     depends_on:
       - bridge
     restart: unless-stopped

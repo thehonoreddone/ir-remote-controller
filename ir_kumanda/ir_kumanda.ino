@@ -26,9 +26,9 @@
 
 // ==================== AYARLAR ====================
 const char* WIFI_SSID = "Galaxy A52s 5G";
-const char* WIFI_PASS = "123456789";
+const char* WIFI_PASS = "123456789..";
 const char* FIREBASE_HOST = "ir-project-5e628-default-rtdb.firebaseio.com";
-const char* MQTT_SERVER = "10.63.149.17";
+const char* MQTT_SERVER = "10.89.16.17";  // Docker'ı çalıştıran HOST IP'si (192.168.x.x şeklinde)
 const int MQTT_PORT = 1883;
 const char* DEVICE_ID = "deneyap-mini-1";
 
@@ -133,13 +133,20 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
   for (unsigned int i = 0; i < length; i++) {
     message += (char)payload[i];
   }
-  Serial.print("📩 MQTT Mesajı [");
-  Serial.print(topic);
-  Serial.print("]: ");
-  Serial.println(message);
+  
+  Serial.println("\n════════════════════════════════════");
+  Serial.println("  📩 MQTT MESAJI ALINDI");
+  Serial.println("════════════════════════════════════");
+  Serial.println("Topic: " + String(topic));
+  Serial.println("Payload: " + message);
+  Serial.println("Length: " + String(length) + " bytes");
 
   DynamicJsonDocument doc(1024);
-  deserializeJson(doc, message);
+  DeserializationError err = deserializeJson(doc, message);
+  if (err) {
+    Serial.println("JSON Parse Error: " + String(err.c_str()));
+    return;
+  }
 
   String t = String(topic);
   
@@ -174,6 +181,13 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
     String button = doc["button"];
     Serial.println("📤 MQTT: IR Gönderiliyor - " + button);
     sendIRSignal(remoteId, button);
+    
+    // Firebase'deki komutu işaretlemeyi buradan yapmamalıyız, çünkü
+    // Bridge üzerinden gelen komut ardından Bridge'in kendisi güncellemeli
+    // Ama doğrudan Firebase'e de yazalım ki web arayüzü görünsün
+    String cmdPath = "commands/" + String(DEVICE_ID);
+    firebasePATCH(cmdPath, "{\"executed\":true,\"executedAt\":" + String(millis()) + "}");
+    Serial.println("✅ Firebase commands güncellendi: executed=true");
   }
 
   // IR Öğrenme Başlat
@@ -188,13 +202,17 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
     learnButton = doc["button"].as<String>();
     isLearning = true;
     learnStartTime = millis();
-    Serial.println("📡 MQTT: IR Öğrenme modu aktif - " + learnButton);
+    Serial.println("════════════════════════════════════");
+    Serial.println("  📡 IR ÖĞRENME MODU AKTİF");
+    Serial.println("  Remote: " + learnRemoteId);
+    Serial.println("  Button: " + learnButton);
+    Serial.println("  Lütfen 10 saniye içinde kumandaya basın...");
+    Serial.println("════════════════════════════════════");
   }
 }
 
 void reconnectMQTT() {
-  // Loop until we're reconnected
-  while (!mqttClient.connected()) {
+  if (!mqttClient.connected()) {
     Serial.print("🔌 MQTT bağlantısı deneniyor...");
     String clientId = "ESP32Client-";
     clientId += String(random(0xffff), HEX);
@@ -202,12 +220,17 @@ void reconnectMQTT() {
     // LWT (Last Will and Testament)
     String statusTopic = "home/" + String(DEVICE_ID) + "/status";
     String lwtPayload = "{\"status\":\"offline\"}";
+    
+    // Keepalive'ı bağlanmadan ÖNCE ayarla
+    mqttClient.setKeepAlive(120);  // 120 saniye (HTTP istekleri için yeterli süre)
 
     if (mqttClient.connect(clientId.c_str(), NULL, NULL, statusTopic.c_str(), 0, true, lwtPayload.c_str())) {
-      Serial.println("bağlandı!");
+      Serial.println("✅ MQTT bağlandı! Client: " + clientId);
       
       // Subscribe
-      mqttClient.subscribe(("home/" + String(DEVICE_ID) + "/cmd/#").c_str());
+      String cmdTopic = "home/" + String(DEVICE_ID) + "/cmd/#";
+      mqttClient.subscribe(cmdTopic.c_str());
+      Serial.println("📡 Abone olundu: " + cmdTopic);
       
       // Online status
       String onlinePayload = "{\"status\":\"online\",\"locked\":" + String(systemLocked ? "true" : "false") + "}";
@@ -215,52 +238,65 @@ void reconnectMQTT() {
     } else {
       Serial.print("hata, rc=");
       Serial.print(mqttClient.state());
-      Serial.println(" 5 saniye bekleniyor");
-      delay(5000);
+      Serial.println(" (10sn sonra tekrar dene)");
     }
   }
 }
 
-
 // ==================== FIREBASE FONKSİYONLARI ====================
 String firebaseGET(const String& path) {
+  // HTTP isteklerinden önce MQTT'yi işle
+  mqttClient.loop();
+  
   HTTPClient http;
   String url = "https://" + String(FIREBASE_HOST) + "/" + path + ".json";
   http.begin(client, url);
-  http.setTimeout(5000);
+  http.setTimeout(3000);  // 3 saniye (daha kısa timeout)
 
   int code = http.GET();
   String result = "";
   if (code == HTTP_CODE_OK) {
     result = http.getString();
   } else {
-    // İstersen debug: Serial.printf("GET hata kodu: %d\n", code);
+    // Debug: Serial.printf("GET hata kodu: %d\n", code);
   }
   http.end();
+  
+  // HTTP isteklerinden sonra MQTT'yi tekrar işle
+  mqttClient.loop();
+  
   return result;
 }
 
 bool firebasePUT(const String& path, const String& json) {
+  mqttClient.loop();  // HTTP öncesi MQTT
+  
   HTTPClient http;
   String url = "https://" + String(FIREBASE_HOST) + "/" + path + ".json";
   http.begin(client, url);
   http.addHeader("Content-Type", "application/json");
-  http.setTimeout(5000);
+  http.setTimeout(3000);  // 3 saniye
 
   int code = http.PUT(json);
   http.end();
+  
+  mqttClient.loop();  // HTTP sonrası MQTT
   return (code == HTTP_CODE_OK);
 }
 
 bool firebasePATCH(const String& path, const String& json) {
+  mqttClient.loop();  // HTTP öncesi MQTT
+  
   HTTPClient http;
   String url = "https://" + String(FIREBASE_HOST) + "/" + path + ".json";
   http.begin(client, url);
   http.addHeader("Content-Type", "application/json");
-  http.setTimeout(5000);
+  http.setTimeout(3000);  // 3 saniye
 
   int code = http.sendRequest("PATCH", json);
   http.end();
+  
+  mqttClient.loop();  // HTTP sonrası MQTT
   return (code == HTTP_CODE_OK);
 }
 
@@ -269,11 +305,22 @@ void updateFirebaseLockStatus() {
   if (WiFi.status() != WL_CONNECTED) return;
 
   String json = "{\"locked\":" + String(systemLocked ? "true" : "false") + "}";
-  firebasePUT("deviceStatus/" + String(DEVICE_ID), json);
+  // PUT yerine PATCH kullanıyoruz ki diğer veriler silinmesin
+  firebasePATCH("deviceStatus/" + String(DEVICE_ID), json);
 }
 
 // ==================== IR FONKSİYONLARI ====================
 void uploadIRSignal(const String& remoteId, const String& button, decode_results& r) {
+  Serial.println("\n════════════════════════════════════");
+  Serial.println("  📡 IR SİNYAL ALGILANDI!");
+  Serial.println("════════════════════════════════════");
+  Serial.println("Protokol: " + typeToString(r.decode_type));
+  Serial.println("Value: 0x" + String((uint32_t)r.value, HEX));
+  Serial.println("Bits: " + String(r.bits));
+  Serial.println("Raw Length: " + String(r.rawlen));
+  Serial.println("Remote ID: " + remoteId);
+  Serial.println("Button: " + button);
+  
   DynamicJsonDocument doc(4096); // Buffer boyutu artırıldı
 
   doc["protocol"] = typeToString(r.decode_type);
@@ -287,6 +334,7 @@ void uploadIRSignal(const String& remoteId, const String& button, decode_results
 
   String json;
   serializeJson(doc, json);
+  Serial.println("JSON Size: " + String(json.length()) + " bytes");
 
   // Kullanıcı isteği: MQTT yerine doğrudan Firebase'e gönder (Daha garantili kayıt)
   Serial.println("📤 Firebase'e yükleniyor...");
@@ -308,17 +356,30 @@ void uploadIRSignal(const String& remoteId, const String& button, decode_results
 }
 
 void sendIRSignal(const String& remoteId, const String& button) {
+  Serial.println("\n════════════════════════════════════");
+  Serial.println("  📤 IR SİNYAL GÖNDERİMİ");
+  Serial.println("════════════════════════════════════");
+  Serial.println("Remote: " + remoteId);
+  Serial.println("Button: " + button);
+  
   String path = "remotes/" + remoteId + "/buttons/" + button;
+  Serial.println("Firebase Path: " + path);
+  
   String json = firebaseGET(path);
+  Serial.println("Firebase Response Length: " + String(json.length()));
 
   if (json.length() < 10) {
-    Serial.println("❌ Sinyal bulunamadı!");
+    Serial.println("❌ Sinyal bulunamadı! Firebase'de kayıt yok.");
+    Serial.println("Alınan veri: " + json);
+    ledError();
     return;
   }
 
   DynamicJsonDocument doc(16384);
-  if (deserializeJson(doc, json) != DeserializationError::Ok) {
-    Serial.println("❌ JSON hatası!");
+  DeserializationError err = deserializeJson(doc, json);
+  if (err != DeserializationError::Ok) {
+    Serial.println("❌ JSON parse hatası: " + String(err.c_str()));
+    ledError();
     return;
   }
 
@@ -326,46 +387,73 @@ void sendIRSignal(const String& remoteId, const String& button) {
   uint32_t value = doc["value"] | 0;
   uint16_t bits = doc["bits"] | 0;
   JsonArray raw = doc["raw"];
+  
+  Serial.println("Protokol: " + String(proto));
+  Serial.println("Value: 0x" + String(value, HEX));
+  Serial.println("Bits: " + String(bits));
+  Serial.println("Raw Length: " + String(raw.size()));
 
   irrecv.disableIRIn();
+  // IR işlemi sırasında MQTT keepalive'ı kontrol et
+  mqttClient.loop();
   delay(50);
 
   bool sent = false;
+  int repeatCount = 3; // Tekrar sayısını artırdık (Projeksiyonlar için önemli)
 
-  // Protokole göre gönder
-  if (strcmp(proto, "NEC") == 0 && bits > 0) {
-    irsend.sendNEC(value, bits);
-    delay(100);
-    irsend.sendNEC(value, bits);
-    sent = true;
-  }
-  else if (strcmp(proto, "EPSON") == 0 && bits > 0) {
-    irsend.sendEpson(value, bits);
-    delay(100);
-    irsend.sendEpson(value, bits);
-    sent = true;
-  }
-  else if (strcmp(proto, "SAMSUNG") == 0 && bits > 0) {
-    irsend.sendSAMSUNG(value, bits);
-    delay(100);
-    irsend.sendSAMSUNG(value, bits);
-    sent = true;
-  }
-  else if (strcmp(proto, "SONY") == 0 && bits > 0) {
-    irsend.sendSony(value, bits);
-    delay(100);
-    irsend.sendSony(value, bits);
-    sent = true;
-  }
-  else if (strcmp(proto, "LG") == 0 && bits > 0) {
-    irsend.sendLG(value, bits);
-    delay(100);
-    irsend.sendLG(value, bits);
-    sent = true;
+  // 1. YÖNTEM: Protokol ile Gönderim
+  // Bilinen protokolleri dene - SADECE value > 0 ise (0 ise protokol anlamsız)
+  if (bits > 0 && value > 0) {
+    Serial.println("📤 Protokol ile gönderiliyor: " + String(proto) + " (value=0x" + String(value, HEX) + ")");
+    if (strcmp(proto, "NEC") == 0) {
+      for(int i=0; i<repeatCount; i++) { irsend.sendNEC(value, bits); delay(40); }
+      sent = true;
+    }
+    else if (strcmp(proto, "EPSON") == 0) {
+      for(int i=0; i<repeatCount; i++) { irsend.sendEpson(value, bits); delay(40); }
+      sent = true;
+    }
+    else if (strcmp(proto, "SAMSUNG") == 0) {
+      for(int i=0; i<repeatCount; i++) { irsend.sendSAMSUNG(value, bits); delay(40); }
+      sent = true;
+    }
+    else if (strcmp(proto, "SONY") == 0) {
+      for(int i=0; i<repeatCount; i++) { irsend.sendSony(value, bits); delay(40); }
+      sent = true;
+    }
+    else if (strcmp(proto, "LG") == 0) {
+      for(int i=0; i<repeatCount; i++) { irsend.sendLG(value, bits); delay(40); }
+      sent = true;
+    }
+    else if (strcmp(proto, "PANASONIC") == 0) {
+      for(int i=0; i<repeatCount; i++) { irsend.sendPanasonic(value, bits); delay(40); }
+      sent = true;
+    }
+    else if (strcmp(proto, "JVC") == 0) {
+      for(int i=0; i<repeatCount; i++) { irsend.sendJVC(value, bits, false); delay(40); }
+      sent = true;
+    }
+    else if (strcmp(proto, "RC5") == 0) {
+      for(int i=0; i<repeatCount; i++) { irsend.sendRC5(value, bits); delay(40); }
+      sent = true;
+    }
+    else if (strcmp(proto, "RC6") == 0) {
+      for(int i=0; i<repeatCount; i++) { irsend.sendRC6(value, bits); delay(40); }
+      sent = true;
+    }
   }
 
-  // Raw gönderim
-  if (!sent && raw.size() > 0) {
+  // 2. YÖNTEM: Raw Gönderim (EN GÜVENİLİR)
+  // Projeksiyon cihazları standart protokolleri modifiye eder, Raw en güvenlisidir.
+  // Value 0 olduğunda SADECE Raw çalışır!
+  if (raw.size() > 0) {
+    if (value == 0) {
+      Serial.println("⚠️ Value=0, protokol atlanıyor. SADECE Raw gönderilecek!");
+    } else if (sent) {
+      Serial.println("ℹ️ Protokol gönderildi, garanti için Raw da gönderiliyor...");
+    }
+    delay(150); // Protokol gönderimi sonrası biraz bekle (projektörler için önemli)
+    
     uint16_t rawBuf[RAW_BUF_SIZE];
     size_t len = min((size_t)raw.size(), (size_t)RAW_BUF_SIZE);
 
@@ -373,21 +461,55 @@ void sendIRSignal(const String& remoteId, const String& button) {
       rawBuf[i] = raw[i].as<uint16_t>();
     }
 
-    irsend.sendRaw(rawBuf, len, 38);
-    delay(100);
-    irsend.sendRaw(rawBuf, len, 38);
+    Serial.println("📤 Raw Sinyal Gönderiliyor (" + String(len) + " uzunluk)...");
+    
+    // Projektörler için farklı frekanslar ve daha uzun delay dene
+    // EPSON projektörler genellikle 38kHz kullanır
+    int rawRepeat = 5; // Daha fazla tekrar (projektörler için)
+    
+    for(int i=0; i<rawRepeat; i++) {
+      irsend.sendRaw(rawBuf, len, 38);  // 38kHz
+      delay(100);  // Daha uzun bekleme (projektörler sinyal arası gap ister)
+      mqttClient.loop();
+      Serial.print(".");
+    }
+    Serial.println(" Tamamlandı!");
+    
+    // Bazı projektörler 36kHz kullanır, onu da deneyelim
+    Serial.println("📤 36kHz ile de deneniyor...");
+    delay(200);
+    for(int i=0; i<3; i++) {
+      irsend.sendRaw(rawBuf, len, 36);  // 36kHz alternatif
+      delay(100);
+      mqttClient.loop();
+    }
+    
     sent = true;
   }
 
   delay(50);
+  mqttClient.loop();  // IR işleminden sonra
   irrecv.enableIRIn();
 
   if (sent) {
-    Serial.println("✅ Gönderildi!");
+    Serial.println("\n✅ IR SİNYALİ GÖNDERİLDİ!");
+    Serial.println("════════════════════════════════════\n");
     ledCommandSent();  // Gönderim başarılı LED bildirimi
+    
+    // MQTT üzerinden gönderim bildirimi
+    String logTopic = "home/" + String(DEVICE_ID) + "/event/ir_sent";
+    String logJson = "{\"remoteId\":\"" + remoteId + "\",\"button\":\"" + button + "\",\"success\":true,\"timestamp\":" + String(millis()) + "}";
+    mqttClient.publish(logTopic.c_str(), logJson.c_str());
   } else {
-    Serial.println("❌ Gönderilemedi!");
+    Serial.println("\n❌ IR SİNYALİ GÖNDERİLEMEDİ!");
+    Serial.println("Sebep: Protokol tanınmadı veya raw data yok");
+    Serial.println("════════════════════════════════════\n");
     ledError();  // Hata LED bildirimi
+    
+    // MQTT üzerinden hata bildirimi
+    String logTopic = "home/" + String(DEVICE_ID) + "/event/ir_sent";
+    String logJson = "{\"remoteId\":\"" + remoteId + "\",\"button\":\"" + button + "\",\"success\":false,\"error\":\"unknown_protocol\"}";
+    mqttClient.publish(logTopic.c_str(), logJson.c_str());
   }
 }
 
@@ -623,10 +745,11 @@ void processMorseButton() {
 
     // 🚀 Kilit durumunu güncelle (Web arayüzü ve Firebase doğru görsün)
     updateFirebaseLockStatus();
-
-    // ❗ PUT değildi → PATCH kullandık. Bu sadece locked alanını günceller
-    firebasePATCH("deviceStatus/" + String(DEVICE_ID),
-                  "{\"locked\":" + String(systemLocked ? "true" : "false") + "}");
+    
+    // MQTT üzerinden de bildir (Bağlantıyı canlı tutmak için önemli)
+    String statusJson = "{\"locked\":" + String(systemLocked ? "true" : "false") + "}";
+    mqttClient.publish(("home/" + String(DEVICE_ID) + "/status").c_str(), statusJson.c_str(), true);
+    mqttClient.loop(); // MQTT'yi hemen işle
 
     // Reset
     morseInput = "";
@@ -752,6 +875,7 @@ void setup() {
     mqttClient.setServer(MQTT_SERVER, MQTT_PORT);
     mqttClient.setCallback(mqttCallback);
     mqttClient.setBufferSize(4096); // Büyük IR paketleri için buffer artırıldı
+    mqttClient.setKeepAlive(60);    // Timeout süresini 60 saniyeye çıkar (HTTP istekleri sırasında kopmaması için)
 
     /* 
     // FreeRTOS Web Görevi (Web komutları ayrı task'ta)
@@ -791,6 +915,14 @@ void setup() {
 }
 
 void loop() {
+  // MQTT keepalive mekanizması
+  static unsigned long lastMQTTKeepAlive = 0;
+  static unsigned long lastMQTTReconnectAttempt = 0;
+  static unsigned long lastWiFiCheck = 0;
+  const unsigned long MQTT_KEEPALIVE_INTERVAL = 30000;  // 30 saniye
+  const unsigned long MQTT_RECONNECT_INTERVAL = 10000;  // 10 saniye
+  const unsigned long WIFI_CHECK_INTERVAL = 5000;  // 5 saniye
+
   // 1. Morse butonu - HER ZAMAN öncelikli, loop bloklanmıyor
   processMorseButton();
 
@@ -798,22 +930,58 @@ void loop() {
   processSerialCommand();
 
   // 3. MQTT Loop
+  unsigned long now = millis();
+  
+  // WiFi bağlantısını kontrol et (5 saniyede bir)
+  if (now - lastWiFiCheck >= WIFI_CHECK_INTERVAL) {
+    lastWiFiCheck = now;
+    if (WiFi.status() != WL_CONNECTED) {
+      Serial.println("❌ WiFi bağlantısı koptu, yeniden bağlanıyor...");
+      WiFi.reconnect();
+    }
+  }
+  
   if (!mqttClient.connected()) {
+    // 10 saniyede bir reconnect dene (blocking delay yok)
+    if (now - lastMQTTReconnectAttempt >= MQTT_RECONNECT_INTERVAL) {
+      lastMQTTReconnectAttempt = now;
     reconnectMQTT();
   }
+  }
+  
+  // MQTT'yi çalıştır (message handling)
   mqttClient.loop();
+  
+  // Keepalive: 30 saniyede bir status gönder (bağlantıyı canlı tut)
+  if (mqttClient.connected() && (now - lastMQTTKeepAlive >= MQTT_KEEPALIVE_INTERVAL)) {
+    lastMQTTKeepAlive = now;
+    String statusTopic = "home/" + String(DEVICE_ID) + "/status";
+    String statusPayload = "{\"status\":\"online\",\"locked\":" + String(systemLocked ? "true" : "false") + "}";
+    mqttClient.publish(statusTopic.c_str(), statusPayload.c_str(), true);
+    // Serial.println("💓 MQTT Keepalive gönderildi");
+  }
 
   // 4. IR Öğrenme Döngüsü (MQTT'den tetiklenir)
   if (isLearning) {
     if (millis() - learnStartTime > 10000) {
-      Serial.println("⏱️ IR Öğrenme zaman aşımı!");
+      Serial.println("════════════════════════════════════");
+      Serial.println("  ⏱️ IR ÖĞRENME ZAMAN AŞIMI!");
+      Serial.println("════════════════════════════════════\n");
       isLearning = false;
       ledError();
+      
+      // Firebase'e başarısızlık bildir
+      firebasePATCH("learnRequests/" + String(DEVICE_ID), 
+                    "{\"handled\":true,\"success\":false,\"handledAt\":" + String(millis()) + "}");
     } else {
       if (irrecv.decode(&irResults)) {
         uploadIRSignal(learnRemoteId, learnButton, irResults);
         irrecv.resume();
         isLearning = false;
+        
+        // Firebase'e başarı bildir
+        firebasePATCH("learnRequests/" + String(DEVICE_ID), 
+                      "{\"handled\":true,\"success\":true,\"handledAt\":" + String(millis()) + "}");
       }
     }
   }

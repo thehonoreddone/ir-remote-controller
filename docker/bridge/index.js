@@ -89,26 +89,38 @@ mqttClient.on('connect', () => {
 mqttClient.on('message', async (topic, message) => {
   try {
     const payload = JSON.parse(message.toString());
-    console.log(`📨 Mesaj alındı [${topic}]:`, payload);
+    
+    console.log(`\n${'═'.repeat(50)}`);
+    console.log('📨 MQTT MESAJI ALINDI');
+    console.log(`${'═'.repeat(50)}`);
+    console.log(`Topic: ${topic}`);
+    console.log(`Payload:`, JSON.stringify(payload, null, 2));
     
     // Topic'i parse et
     const parts = topic.split('/');
     const deviceId = parts[1];
+    console.log(`Device ID: ${deviceId}`);
     
     if (topic.includes('/status')) {
+      console.log('📊 İşlem Tipi: Cihaz Durumu Güncelleme');
       // Cihaz durumu güncelleme
       await handleDeviceStatus(deviceId, payload);
     } else if (topic.includes('/ir/learned/')) {
+      console.log('📡 İşlem Tipi: Öğrenilen IR Sinyali');
       // Öğrenilen IR sinyali
       const remoteId = parts[3];
       const button = parts[4];
+      console.log(`Remote ID: ${remoteId}, Button: ${button}`);
       await handleLearnedIR(deviceId, remoteId, button, payload);
     } else if (topic.includes('/event/')) {
+      console.log('📝 İşlem Tipi: Cihaz Olayı');
       // Cihaz olayları (log)
       await handleDeviceEvent(deviceId, payload);
     }
+    console.log(`${'─'.repeat(50)}\n`);
   } catch (error) {
     console.error('❌ Mesaj işleme hatası:', error.message);
+    console.error('Raw message:', message.toString());
   }
 });
 
@@ -203,69 +215,145 @@ async function handleDeviceEvent(deviceId, payload) {
 function setupFirebaseListeners() {
   if (!db) return;
   
-  // Yeni komutları dinle
-  db.ref('commands').on('child_changed', (snapshot) => {
+  console.log('🔧 Firebase dinleyicileri başlatılıyor...');
+  
+  // Komutları sadece ilk eklendiğinde ve executed=false ise MQTT'ye gönder
+  db.ref('commands').on('child_added', (snapshot) => {
     const deviceId = snapshot.key;
     const data = snapshot.val();
-    
     if (data && data.executed === false && data.remoteId && data.button) {
-      console.log(`📤 Firebase komutu algılandı: ${deviceId}`);
-      
-      // MQTT'ye gönder
-      mqttClient.publish(`home/${deviceId}/cmd/ir/send`, JSON.stringify({
+      console.log(`\n${'═'.repeat(50)}`);
+      console.log('📥 FIREBASE COMMANDS YENİ EKLENDİ');
+      console.log(`${'═'.repeat(50)}`);
+      console.log(`Device ID: ${deviceId}`);
+      console.log(`Data:`, JSON.stringify(data, null, 2));
+      const mqttPayload = {
         remoteId: data.remoteId,
         button: data.button,
         requestId: data.requestId || `fb_${Date.now()}`,
         timestamp: Date.now()
-      }), { qos: 1 });
+      };
+      console.log(`Payload:`, JSON.stringify(mqttPayload, null, 2));
+      mqttClient.publish(`home/${deviceId}/cmd/ir/send`, JSON.stringify(mqttPayload), { qos: 1 }, (err) => {
+        if (err) {
+          console.error(`❌ MQTT publish hatası:`, err);
+        } else {
+          console.log(`✅ MQTT mesajı gönderildi!`);
+        }
+      });
+      console.log(`${'─'.repeat(50)}\n`);
+    }
+  });
+
+  // executed=true olduğunda logla ve tekrar publish etme
+  db.ref('commands').on('child_changed', (snapshot) => {
+    const deviceId = snapshot.key;
+    const data = snapshot.val();
+    if (data && data.executed === true) {
+      console.log(`\n${'═'.repeat(50)}`);
+      console.log('✅ Komut işlendi (executed=true)');
+      console.log(`${'═'.repeat(50)}`);
+      console.log(`Device ID: ${deviceId}`);
+      console.log(`Data:`, JSON.stringify(data, null, 2));
+      console.log(`${'─'.repeat(50)}\n`);
     }
   });
   
-  // Kilit açma isteklerini dinle
-  db.ref('unlock').on('child_changed', (snapshot) => {
+  // Kilit açma isteklerini dinle - hem yeni hem değişen
+  const handleUnlockRequest = (snapshot) => {
     const deviceId = snapshot.key;
     const data = snapshot.val();
     
+    console.log(`\n${'═'.repeat(50)}`);
+    console.log('🔓 FIREBASE UNLOCK İSTEĞİ');
+    console.log(`${'═'.repeat(50)}`);
+    console.log(`Device ID: ${deviceId}`);
+    console.log(`Data:`, JSON.stringify(data, null, 2));
+    
     if (data && data.unlock === true && data.handled === false) {
-      console.log(`🔓 Firebase kilit açma isteği: ${deviceId}`);
+      console.log(`📤 MQTT'ye iletiliyor: home/${deviceId}/cmd/unlock`);
       
       mqttClient.publish(`home/${deviceId}/cmd/unlock`, JSON.stringify({
         action: 'unlock',
         timestamp: Date.now()
-      }), { qos: 1 });
+      }), { qos: 1 }, (err) => {
+        if (err) {
+          console.error(`❌ MQTT publish hatası:`, err);
+        } else {
+          console.log(`✅ MQTT mesajı gönderildi!`);
+        }
+      });
     }
-  });
+    console.log(`${'─'.repeat(50)}\n`);
+  };
   
-  // Kilitleme isteklerini dinle
-  db.ref('lockCommand').on('child_changed', (snapshot) => {
+  db.ref('unlock').on('child_added', handleUnlockRequest);
+  db.ref('unlock').on('child_changed', handleUnlockRequest);
+  
+  // Kilitleme isteklerini dinle - hem yeni hem değişen
+  const handleLockRequest = (snapshot) => {
     const deviceId = snapshot.key;
     const data = snapshot.val();
     
+    console.log(`\n${'═'.repeat(50)}`);
+    console.log('🔒 FIREBASE LOCK İSTEĞİ');
+    console.log(`${'═'.repeat(50)}`);
+    console.log(`Device ID: ${deviceId}`);
+    console.log(`Data:`, JSON.stringify(data, null, 2));
+    
     if (data && data.lock === true && data.handled === false) {
-      console.log(`🔒 Firebase kilitleme isteği: ${deviceId}`);
+      console.log(`📤 MQTT'ye iletiliyor: home/${deviceId}/cmd/lock`);
       
       mqttClient.publish(`home/${deviceId}/cmd/lock`, JSON.stringify({
         action: 'lock',
         timestamp: Date.now()
-      }), { qos: 1 });
+      }), { qos: 1 }, (err) => {
+        if (err) {
+          console.error(`❌ MQTT publish hatası:`, err);
+        } else {
+          console.log(`✅ MQTT mesajı gönderildi!`);
+        }
+      });
     }
-  });
+    console.log(`${'─'.repeat(50)}\n`);
+  };
   
-  // IR öğrenme isteklerini dinle
-  db.ref('learnRequests').on('child_changed', (snapshot) => {
+  db.ref('lockCommand').on('child_added', handleLockRequest);
+  db.ref('lockCommand').on('child_changed', handleLockRequest);
+  
+  // IR öğrenme isteklerini dinle - hem yeni eklenen hem değişen için
+  const handleLearnRequest = (snapshot) => {
     const deviceId = snapshot.key;
     const data = snapshot.val();
     
+    console.log(`\n${'═'.repeat(50)}`);
+    console.log('📡 FIREBASE LEARN İSTEĞİ ALGILANDI');
+    console.log(`${'═'.repeat(50)}`);
+    console.log(`Device ID: ${deviceId}`);
+    console.log(`Data:`, JSON.stringify(data, null, 2));
+    
     if (data && data.handled === false && data.remoteId && data.button) {
-      console.log(`📡 Firebase öğrenme isteği: ${deviceId}`);
+      console.log(`📤 MQTT'ye iletiliyor: home/${deviceId}/cmd/ir/learn`);
       
       mqttClient.publish(`home/${deviceId}/cmd/ir/learn`, JSON.stringify({
         remoteId: data.remoteId,
         button: data.button,
         timestamp: Date.now()
-      }), { qos: 1 });
+      }), { qos: 1 }, (err) => {
+        if (err) {
+          console.error(`❌ MQTT publish hatası:`, err);
+        } else {
+          console.log(`✅ MQTT mesajı gönderildi!`);
+        }
+      });
+    } else {
+      console.log('⏭️ İstek zaten işlenmiş veya eksik veri (handled=' + (data?.handled) + ')');
     }
-  });
+    console.log(`${'─'.repeat(50)}\n`);
+  };
+  
+  db.ref('learnRequests').on('child_added', handleLearnRequest);
+  db.ref('learnRequests').on('child_changed', handleLearnRequest);
   
   console.log('✅ Firebase dinleyicileri aktif');
 }
