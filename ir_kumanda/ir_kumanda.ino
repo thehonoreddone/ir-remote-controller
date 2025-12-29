@@ -1,50 +1,16 @@
 /*
-  Deneyap Mini V2 (ESP32-S2) - Firebase REST Tabanlı IR Kumanda Kopyalama Sistemi
-  
-  EPSON projeksiyonda test edildi ve çalışıyor!
+  Deneyap Mini V2 - IR Kumanda + Morse Kilit Sistemi (FreeRTOS + Kolay Morse)
 
+  Özellikler:
+  - Morse şifresi ile kilit aç/kapa (BOOT butonu)
+  - Web'den kilit aç/kapa
+  - IR kumanda öğrenme ve gönderme (Firebase)
+  
   Donanım:
   - Deneyap Mini V2 (ESP32-S2)
-  - IR alıcı: TL1838 -> A1
-  - IR verici: IR LED (+ NPN + direnç) -> A2
-  - Ortak GND şart!
-
-  Kullanılan kütüphaneler (Library Manager'dan kur):
-  - IRremoteESP8266   (crankyoldgit / IRremoteESP8266)
-  - ArduinoJson       (Benoit Blanchon, v6.x)
-  - WiFi (ESP32 core ile geliyor)
-  - HTTPClient (ESP32 core ile geliyor)
-
-  Firebase Realtime Database yapısı:
-
-  /remotes/{remoteId}/buttons/{buttonName} = {
-      "protocol": "EPSON",
-      "value": 123456,
-      "bits": 32,
-      "freq": 38,
-      "raw": [9000,4500,560,560,...],
-      "rawLen": 100
-  }
-
-  /learnRequests/{deviceId} = {
-      "remoteId": "epson_proj",
-      "button": "power",
-      "handled": false,
-      "handledAt": 0,
-      "success": false
-  }
-
-  /commands/{deviceId} = {
-      "remoteId": "epson_proj",
-      "button": "power",
-      "executed": false,
-      "executedAt": 0
-  }
-
-  Seri Komutlar:
-    l <remoteId> <button>  -> Öğren ve Firebase'e kaydet
-    p <remoteId> <button>  -> Firebase'den oku ve gönder
-    print                  -> Gelen sinyali yazdır (5s bekle)
+  - IR alıcı: A1
+  - IR verici: A2
+  - Dahili BOOT butonu: GPIO0
 */
 
 #include <Arduino.h>
@@ -52,494 +18,632 @@
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
 #include <ArduinoJson.h>
-
+#include <PubSubClient.h>
 #include <IRremoteESP8266.h>
 #include <IRrecv.h>
 #include <IRsend.h>
 #include <IRutils.h>
 
-// ====== KULLANICININ DOLDURACAĞI BÖLÜM ======
+// ==================== AYARLAR ====================
 const char* WIFI_SSID = "Galaxy A52s 5G";
 const char* WIFI_PASS = "123456789";
-
-// Firebase Realtime DB hostname (https:// ve / olmadan)
 const char* FIREBASE_HOST = "ir-project-5e628-default-rtdb.firebaseio.com";
-
-// DB şifresi (şimdilik boş bırakılabilir, DB kurallarını public yaparsan)
-const char* FIREBASE_AUTH = "";   // örn: "?auth=XXX" şeklinde, şimdilik "" bırak
-
-// Bu cihaza verdiğin ID (web arayüzü bu ID üzerinden konuşacak)
+const char* MQTT_SERVER = "10.63.149.17";
+const int MQTT_PORT = 1883;
 const char* DEVICE_ID = "deneyap-mini-1";
 
-// IR pinleri (Deneyap Mini V2 üzerinde A1 = IR alıcı, A2 = IR verici)
-const uint16_t ALICI_PIN      = A1;
-const uint16_t GONDERICI_PIN  = A2;
+// Pin tanımları
+const uint8_t IR_RECV_PIN = A1;
+const uint8_t IR_SEND_PIN = A2;
+const uint8_t BUTTON_PIN = 0;  // BOOT butonu
 
-// IR raw buffer
-#define RAW_BUFFER_SIZE 1024
+// ==================== MORSE AYARLARI ====================
+// Daha kolay giriş için:
+// - Kısa basış: < 300 ms
+// - Uzun basış: >= 300 ms
+// - Timeout: 1 saniye (1 sn. içinde yeni giriş yoksa şifre değerlendirilir)
+String morsePassword = ".-";      // Varsayılan şifre: .- (kısa-uzun)
+const int SHORT_PRESS = 300;      // 300ms'den kısa = nokta
+const int INPUT_TIMEOUT = 1000;   // 1.0 saniye sessizlik = şifre kontrolü
 
-// ÖNEMLİ: timeout 200ms olarak ayarlandı (çalışan EPSON kodundan)
-IRrecv irrecv(ALICI_PIN, RAW_BUFFER_SIZE, 200);
-IRsend irsend(GONDERICI_PIN);
-decode_results results;
+// ==================== DEĞİŞKENLER ====================
+bool systemLocked = true;
+String morseInput = "";
 
-WiFiClientSecure client;
+// IR Öğrenme Durumu
+bool isLearning = false;
+String learnRemoteId = "";
+String learnButton = "";
+unsigned long learnStartTime = 0;
 
-// Firebase için URL üret
-String firebasePath(const String &path) {
-  // path: "remotes/xxx/buttons/yyy"
-  String url = String("https://") + FIREBASE_HOST + "/" + path + ".json";
-  if (strlen(FIREBASE_AUTH) > 0) {
-    url += FIREBASE_AUTH; // "?auth=xxx"
+// Buton durumu
+bool lastBtnState = HIGH;
+unsigned long btnDownTime = 0;
+unsigned long lastInputTime = 0;
+bool waitingForTimeout = false;
+
+// IR
+#define RAW_BUF_SIZE 1024
+IRrecv irrecv(IR_RECV_PIN, RAW_BUF_SIZE, 200);
+IRsend irsend(IR_SEND_PIN);
+decode_results irResults;
+
+// Network
+WiFiClientSecure client; // Firebase için
+WiFiClient espClient;    // MQTT için
+PubSubClient mqttClient(espClient);
+
+// FreeRTOS web task handle
+TaskHandle_t webTaskHandle = NULL;
+
+// ==================== MQTT FONKSİYONLARI ====================
+void mqttCallback(char* topic, byte* payload, unsigned int length) {
+  String message;
+  for (unsigned int i = 0; i < length; i++) {
+    message += (char)payload[i];
   }
-  return url;
+  Serial.print("📩 MQTT Mesajı [");
+  Serial.print(topic);
+  Serial.print("]: ");
+  Serial.println(message);
+
+  DynamicJsonDocument doc(1024);
+  deserializeJson(doc, message);
+
+  String t = String(topic);
+  
+  // Kilit Komutları
+  if (t.endsWith("/cmd/lock") || t.endsWith("/cmd/unlock")) {
+    String action = doc["action"];
+    if (action == "lock") {
+      systemLocked = true;
+      Serial.println("🔒 MQTT: Kilitlendi!");
+    } else if (action == "unlock") {
+      systemLocked = false;
+      Serial.println("🔓 MQTT: Kilit açıldı!");
+    }
+    updateFirebaseLockStatus();
+    
+    // Durum güncelle
+    String statusJson = "{\"locked\":" + String(systemLocked ? "true" : "false") + "}";
+    mqttClient.publish(("home/" + String(DEVICE_ID) + "/status").c_str(), statusJson.c_str(), true);
+  }
+  
+  // IR Gönderme
+  else if (t.endsWith("/cmd/ir/send")) {
+    if (systemLocked) {
+      Serial.println("⚠️ Sistem kilitli, IR gönderilemez!");
+      return;
+    }
+    String remoteId = doc["remoteId"];
+    String button = doc["button"];
+    Serial.println("📤 MQTT: IR Gönderiliyor - " + button);
+    sendIRSignal(remoteId, button);
+  }
+
+  // IR Öğrenme Başlat
+  else if (t.endsWith("/cmd/ir/learn")) {
+    if (systemLocked) {
+      Serial.println("⚠️ Sistem kilitli, IR öğrenilemez!");
+      return;
+    }
+    learnRemoteId = doc["remoteId"].as<String>();
+    learnButton = doc["button"].as<String>();
+    isLearning = true;
+    learnStartTime = millis();
+    Serial.println("📡 MQTT: IR Öğrenme modu aktif - " + learnButton);
+  }
 }
 
-// Basit GET
-String httpGET(const String &path) {
-  HTTPClient https;
-  String url = firebasePath(path);
-  https.begin(client, url);
-  int code = https.GET();
-  String payload = "";
-  if (code > 0 && code == HTTP_CODE_OK) {
-    payload = https.getString();
+void reconnectMQTT() {
+  // Loop until we're reconnected
+  while (!mqttClient.connected()) {
+    Serial.print("🔌 MQTT bağlantısı deneniyor...");
+    String clientId = "ESP32Client-";
+    clientId += String(random(0xffff), HEX);
+    
+    // LWT (Last Will and Testament)
+    String statusTopic = "home/" + String(DEVICE_ID) + "/status";
+    String lwtPayload = "{\"status\":\"offline\"}";
+
+    if (mqttClient.connect(clientId.c_str(), NULL, NULL, statusTopic.c_str(), 0, true, lwtPayload.c_str())) {
+      Serial.println("bağlandı!");
+      
+      // Subscribe
+      mqttClient.subscribe(("home/" + String(DEVICE_ID) + "/cmd/#").c_str());
+      
+      // Online status
+      String onlinePayload = "{\"status\":\"online\",\"locked\":" + String(systemLocked ? "true" : "false") + "}";
+      mqttClient.publish(statusTopic.c_str(), onlinePayload.c_str(), true);
+    } else {
+      Serial.print("hata, rc=");
+      Serial.print(mqttClient.state());
+      Serial.println(" 5 saniye bekleniyor");
+      delay(5000);
+    }
+  }
+}
+
+
+// ==================== FIREBASE FONKSİYONLARI ====================
+String firebaseGET(const String& path) {
+  HTTPClient http;
+  String url = "https://" + String(FIREBASE_HOST) + "/" + path + ".json";
+  http.begin(client, url);
+  http.setTimeout(5000);
+
+  int code = http.GET();
+  String result = "";
+  if (code == HTTP_CODE_OK) {
+    result = http.getString();
   } else {
-    Serial.print("GET hata, code=");
-    Serial.println(code);
+    // İstersen debug: Serial.printf("GET hata kodu: %d\n", code);
   }
-  https.end();
-  return payload;
+  http.end();
+  return result;
 }
 
-// Basit PUT (tam nesne yazmak için)
-bool httpPUT(const String &path, const String &json) {
-  HTTPClient https;
-  String url = firebasePath(path);
-  https.begin(client, url);
-  https.addHeader("Content-Type", "application/json");
-  int code = https.PUT(json);
-  if (code <= 0) {
-    Serial.print("PUT HTTP hata, code=");
-    Serial.println(code);
-  }
-  https.end();
-  return (code > 0 && (code == HTTP_CODE_OK || code == HTTP_CODE_NO_CONTENT || code == HTTP_CODE_CREATED));
+bool firebasePUT(const String& path, const String& json) {
+  HTTPClient http;
+  String url = "https://" + String(FIREBASE_HOST) + "/" + path + ".json";
+  http.begin(client, url);
+  http.addHeader("Content-Type", "application/json");
+  http.setTimeout(5000);
+
+  int code = http.PUT(json);
+  http.end();
+  return (code == HTTP_CODE_OK);
 }
 
-// PATCH (kısmi güncelleme)
-bool httpPATCH(const String &path, const String &json) {
-  HTTPClient https;
-  String url = firebasePath(path);
-  https.begin(client, url);
-  https.addHeader("Content-Type", "application/json");
-  int code = https.sendRequest("PATCH", json);
-  if (code <= 0) {
-    Serial.print("PATCH HTTP hata, code=");
-    Serial.println(code);
-  }
-  https.end();
-  return (code > 0 && (code == HTTP_CODE_OK || code == HTTP_CODE_NO_CONTENT));
+bool firebasePATCH(const String& path, const String& json) {
+  HTTPClient http;
+  String url = "https://" + String(FIREBASE_HOST) + "/" + path + ".json";
+  http.begin(client, url);
+  http.addHeader("Content-Type", "application/json");
+  http.setTimeout(5000);
+
+  int code = http.sendRequest("PATCH", json);
+  http.end();
+  return (code == HTTP_CODE_OK);
 }
 
-// ==== IR ÖĞRENİLEN SİNYALİ FIREBASE'E YÜKLE ====
-// Tüm projeksiyonlar için çalışır (EPSON, Mitsubishi, vs.)
-void uploadLearned(const String &remoteId, const String &buttonName, decode_results &r) {
-  DynamicJsonDocument doc(16384);  // Daha büyük buffer
+// ==================== KİLİT FONKSİYONLARI ====================
+void updateFirebaseLockStatus() {
+  if (WiFi.status() != WL_CONNECTED) return;
+
+  String json = "{\"locked\":" + String(systemLocked ? "true" : "false") + "}";
+  firebasePUT("deviceStatus/" + String(DEVICE_ID), json);
+}
+
+// ==================== IR FONKSİYONLARI ====================
+void uploadIRSignal(const String& remoteId, const String& button, decode_results& r) {
+  DynamicJsonDocument doc(4096); // Buffer boyutu artırıldı
 
   doc["protocol"] = typeToString(r.decode_type);
-  doc["value"]    = (uint32_t)r.value;
-  doc["bits"]     = r.bits;
-  doc["freq"]     = 38;  // taşıyıcı freq (çoğu cihaz 38kHz)
+  doc["value"] = (uint32_t)r.value;
+  doc["bits"] = r.bits;
 
-  // Raw verileri MİKROSANİYE olarak kaydet
-  // rawbuf dahili olarak RAWTICK (2us) biriminde saklanıyor
-  // sendRaw() mikrosaniye bekliyor, bu yüzden 2 ile çarpıyoruz
   JsonArray raw = doc.createNestedArray("raw");
-  uint16_t rawLen = r.rawlen;
-  if (rawLen > RAW_BUFFER_SIZE) rawLen = RAW_BUFFER_SIZE;
-  
-  // İlk eleman (index 0) gap süresi, onu atlıyoruz
-  for (uint16_t i = 1; i < rawLen; i++) {
-    // RAWTICK = 2, gerçek mikrosaniye = rawbuf[i] * 2
+  for (uint16_t i = 1; i < r.rawlen; i++) {
     raw.add((uint32_t)(r.rawbuf[i] * 2));
   }
+
+  String json;
+  serializeJson(doc, json);
+
+  // Kullanıcı isteği: MQTT yerine doğrudan Firebase'e gönder (Daha garantili kayıt)
+  Serial.println("📤 Firebase'e yükleniyor...");
+  String path = "remotes/" + remoteId + "/buttons/" + button;
   
-  doc["rawLen"] = rawLen - 1;  // Gap hariç uzunluk
-
-  // Debug: İlk birkaç timing değerini yazdır
-  Serial.print("İlk 10 raw timing (us): ");
-  for (uint16_t i = 1; i < 11 && i < rawLen; i++) {
-    Serial.printf("%u ", r.rawbuf[i] * 2);
-  }
-  Serial.println();
-
-  String out;
-  serializeJson(doc, out);
-
-  String path = String("remotes/") + remoteId + "/buttons/" + buttonName;
-
-  Serial.println("Firebase'e sinyal yükleniyor: " + path);
-  Serial.printf("Protocol: %s, Value: 0x%X, Bits: %d, Raw length: %d\n", 
-                typeToString(r.decode_type).c_str(), (unsigned int)r.value, r.bits, rawLen - 1);
-  
-  bool ok = httpPUT(path, out);
-  if (ok) {
-    Serial.println("✅ Öğrenilen sinyal Firebase'e yüklendi.");
+  if (firebasePUT(path, json)) {
+    Serial.println("✅ Sinyal Firebase'e kaydedildi!");
+    
+    // Bilgi amaçlı MQTT'ye de log düşelim (Opsiyonel)
+    String logTopic = "home/" + String(DEVICE_ID) + "/event/log";
+    String logJson = "{\"type\":\"ir_learned\",\"remoteId\":\"" + remoteId + "\",\"button\":\"" + button + "\",\"success\":true}";
+    mqttClient.publish(logTopic.c_str(), logJson.c_str());
+    
   } else {
-    Serial.println("❌ Firebase yüklemesi başarısız.");
+    Serial.println("❌ Firebase kayıt hatası!");
   }
 }
 
-// ==== FIREBASE'DEN SİNYAL OKU VE GÖNDER ====
-// Çalışan EPSON kodundan alındı - gönderim öncesi alıcı kapatılıyor
-void processSendCommand(const String &remoteId, const String &buttonName, const String &cmdPath) {
-  // 1) Kayıtlı butonu çek
-  String path = String("remotes/") + remoteId + "/buttons/" + buttonName;
-  String json = httpGET(path);
-  if (json.length() <= 2) {
-    Serial.println("⚠️ Kayıt bulunamadı: " + path);
+void sendIRSignal(const String& remoteId, const String& button) {
+  String path = "remotes/" + remoteId + "/buttons/" + button;
+  String json = firebaseGET(path);
+
+  if (json.length() < 10) {
+    Serial.println("❌ Sinyal bulunamadı!");
     return;
   }
 
-  DynamicJsonDocument doc(8192);
-  DeserializationError err = deserializeJson(doc, json);
-  if (err) {
-    Serial.print("JSON parse error: ");
-    Serial.println(err.f_str());
+  DynamicJsonDocument doc(16384);
+  if (deserializeJson(doc, json) != DeserializationError::Ok) {
+    Serial.println("❌ JSON hatası!");
     return;
   }
 
-  const char* proto   = doc["protocol"] | "UNKNOWN";
-  uint32_t value      = doc["value"] | 0;
-  uint16_t bits       = doc["bits"] | 0;
-  uint16_t freq       = doc["freq"] | 38;
-  uint16_t rawLen     = doc["rawLen"] | 0;
-  JsonArray raw       = doc["raw"].as<JsonArray>();
+  const char* proto = doc["protocol"] | "UNKNOWN";
+  uint32_t value = doc["value"] | 0;
+  uint16_t bits = doc["bits"] | 0;
+  JsonArray raw = doc["raw"];
 
-  Serial.printf("📡 Gönderiliyor: remote=%s button=%s proto=%s\n",
-                remoteId.c_str(), buttonName.c_str(), proto);
-  Serial.printf("Value: 0x%X, Bits: %d, RawLen: %d\n", value, bits, rawLen);
-
-  // ❗❗ GÖNDERİM ÖNCESİ ALICIYI KAPAT ❗❗
   irrecv.disableIRIn();
   delay(50);
 
   bool sent = false;
 
-  // Protokole özel gönderme (çalışan EPSON kodundan)
-  if (strcmp(proto, "EPSON") == 0 && bits > 0) {
-    Serial.printf("EPSON kodu gönderiliyor: 0x%X (%u bit)\n", value, bits);
-    irsend.sendEpson(value, bits);
-    delay(120);
-    irsend.sendEpson(value, bits);
+  // Protokole göre gönder
+  if (strcmp(proto, "NEC") == 0 && bits > 0) {
+    irsend.sendNEC(value, bits);
+    delay(100);
+    irsend.sendNEC(value, bits);
     sent = true;
   }
-  else if (strcmp(proto, "NEC") == 0 && bits > 0) {
-    Serial.println("NEC protokolü ile gönderiliyor...");
-    irsend.sendNEC(value, bits);
-    delay(120);
-    irsend.sendNEC(value, bits);
+  else if (strcmp(proto, "EPSON") == 0 && bits > 0) {
+    irsend.sendEpson(value, bits);
+    delay(100);
+    irsend.sendEpson(value, bits);
     sent = true;
   }
   else if (strcmp(proto, "SAMSUNG") == 0 && bits > 0) {
-    Serial.println("SAMSUNG protokolü ile gönderiliyor...");
     irsend.sendSAMSUNG(value, bits);
-    delay(120);
+    delay(100);
     irsend.sendSAMSUNG(value, bits);
     sent = true;
   }
   else if (strcmp(proto, "SONY") == 0 && bits > 0) {
-    Serial.println("SONY protokolü ile gönderiliyor...");
     irsend.sendSony(value, bits);
-    delay(120);
+    delay(100);
     irsend.sendSony(value, bits);
     sent = true;
   }
   else if (strcmp(proto, "LG") == 0 && bits > 0) {
-    Serial.println("LG protokolü ile gönderiliyor...");
     irsend.sendLG(value, bits);
-    delay(120);
+    delay(100);
     irsend.sendLG(value, bits);
     sent = true;
   }
-  else if (strcmp(proto, "PANASONIC") == 0 && bits > 0) {
-    Serial.println("PANASONIC protokolü ile gönderiliyor...");
-    irsend.sendPanasonic64(value, bits);
-    delay(120);
-    irsend.sendPanasonic64(value, bits);
-    sent = true;
-  }
-  else if (strcmp(proto, "RC5") == 0 && bits > 0) {
-    Serial.println("RC5 protokolü ile gönderiliyor...");
-    irsend.sendRC5(value, bits);
-    delay(120);
-    irsend.sendRC5(value, bits);
-    sent = true;
-  }
-  else if (strcmp(proto, "RC6") == 0 && bits > 0) {
-    Serial.println("RC6 protokolü ile gönderiliyor...");
-    irsend.sendRC6(value, bits);
-    delay(120);
-    irsend.sendRC6(value, bits);
-    sent = true;
-  }
-  else if (strcmp(proto, "MITSUBISHI") == 0 && bits > 0) {
-    Serial.println("MITSUBISHI protokolü ile gönderiliyor...");
-    irsend.sendMitsubishi(value, bits);
-    delay(120);
-    irsend.sendMitsubishi(value, bits);
-    sent = true;
-  }
-  else if (strcmp(proto, "MITSUBISHI2") == 0 && bits > 0) {
-    Serial.println("MITSUBISHI2 protokolü ile gönderiliyor...");
-    irsend.sendMitsubishi2(value, bits);
-    delay(120);
-    irsend.sendMitsubishi2(value, bits);
-    sent = true;
-  }
-  else if (strcmp(proto, "MITSUBISHI_AC") == 0) {
-    Serial.println("MITSUBISHI_AC protokolü - raw ile gönderiliyor...");
-    // AC protokolleri için raw kullanılacak
-  }
-  else if (strcmp(proto, "MITSUBISHI136") == 0) {
-    Serial.println("MITSUBISHI136 protokolü - raw ile gönderiliyor...");
-    // Özel protokoller için raw kullanılacak
-  }
-  else if (strcmp(proto, "MITSUBISHI112") == 0) {
-    Serial.println("MITSUBISHI112 protokolü - raw ile gönderiliyor...");
-    // Özel protokoller için raw kullanılacak
-  }
-  
-  // Protokol tanınmadıysa veya UNKNOWN ise raw ile gönder
-  // Bu Mitsubishi gibi özel protokoller için çalışır
+
+  // Raw gönderim
   if (!sent && raw.size() > 0) {
-    static uint16_t rawBuf[RAW_BUFFER_SIZE];
-    size_t len = raw.size();
-    if (len > RAW_BUFFER_SIZE) len = RAW_BUFFER_SIZE;
-    
-    size_t i = 0;
-    for (JsonVariant v : raw) {
-      if (i >= len) break;
-      rawBuf[i++] = (uint16_t)v.as<uint32_t>();
+    uint16_t rawBuf[RAW_BUF_SIZE];
+    size_t len = min((size_t)raw.size(), (size_t)RAW_BUF_SIZE);
+
+    for (size_t i = 0; i < len; i++) {
+      rawBuf[i] = raw[i].as<uint16_t>();
     }
 
-    Serial.printf("Raw sinyal gönderiliyor: %u eleman, %u kHz\n", (unsigned)i, (unsigned)freq);
-    
-    // Debug: İlk birkaç timing değerini yazdır
-    Serial.print("İlk 10 timing: ");
-    for (size_t j = 0; j < 10 && j < i; j++) {
-      Serial.printf("%u ", rawBuf[j]);
-    }
-    Serial.println();
-
-    // 3 kez gönder (bazı cihazlar tekrar bekler)
-    for (int repeat = 0; repeat < 3; repeat++) {
-      irsend.sendRaw(rawBuf, i, freq);
-      delay(100);  // Tekrarlar arası bekleme
-    }
+    irsend.sendRaw(rawBuf, len, 38);
+    delay(100);
+    irsend.sendRaw(rawBuf, len, 38);
     sent = true;
   }
 
-  // ❗❗ GÖNDERİM SONRASI ALICIYI TEKRAR AÇ ❗❗
   delay(50);
   irrecv.enableIRIn();
 
-  if (sent) {
-    Serial.println("✅ Gönderim tamamlandı.");
-  } else {
-    Serial.println("⚠️ Gönderilecek veri bulunamadı.");
-  }
-
-  // Komutu işlenmiş olarak işaretle (Firebase için)
-  if (cmdPath != "serial_cmd") {
-    DynamicJsonDocument patch(256);
-    patch["executed"]   = true;
-    patch["executedAt"] = millis();
-    String s;
-    serializeJson(patch, s);
-    httpPATCH(cmdPath, s);
-  }
+  Serial.println(sent ? "✅ Gönderildi!" : "❌ Gönderilemedi!");
 }
 
-// ==== /commands/{deviceId} düğümünü poll et ====
-void loopPollCommands() {
-  String cmdPath = String("commands/") + DEVICE_ID;
-  String payload = httpGET(cmdPath);
-  if (payload.length() <= 2) return;  // bos veya null
+// ==================== WEB KOMUTLARI (AYRI TASK’TA ÇALIŞACAK) ====================
+void checkWebCommands() {
+  if (WiFi.status() != WL_CONNECTED) return;
 
-  DynamicJsonDocument doc(1024);
-  if (deserializeJson(doc, payload) != DeserializationError::Ok) {
-    return;
+  // Kilit açma
+  String data = firebaseGET("unlock/" + String(DEVICE_ID));
+  if (data.indexOf("\"unlock\":true") >= 0 && data.indexOf("\"handled\":false") >= 0) {
+    systemLocked = false;
+    Serial.println("\n🔓 WEB: Kilit açıldı!");
+    updateFirebaseLockStatus();
+    firebasePATCH("unlock/" + String(DEVICE_ID), "{\"handled\":true}");
+    // Devam et
   }
 
-  bool executed   = doc["executed"] | false;
-  String remoteId = doc["remoteId"] | "";
-  String button   = doc["button"]   | "";
-
-  if (!executed && remoteId.length() && button.length()) {
-    Serial.println("🔥 Firebase komutu: send " + remoteId + " / " + button);
-    processSendCommand(remoteId, button, cmdPath);
-  }
-}
-
-// ==== /learnRequests/{deviceId} düğümünü poll et ====
-void loopPollLearnRequests() {
-  String lrPath  = String("learnRequests/") + DEVICE_ID;
-  String payload = httpGET(lrPath);
-  if (payload.length() <= 2) return;
-
-  DynamicJsonDocument doc(1024);
-  if (deserializeJson(doc, payload) != DeserializationError::Ok) {
-    return;
+  // Kilitleme
+  data = firebaseGET("lockCommand/" + String(DEVICE_ID));
+  if (data.indexOf("\"lock\":true") >= 0 && data.indexOf("\"handled\":false") >= 0) {
+    systemLocked = true;
+    Serial.println("\n🔒 WEB: Kilitlendi!");
+    updateFirebaseLockStatus();
+    firebasePATCH("lockCommand/" + String(DEVICE_ID), "{\"handled\":true}");
   }
 
-  bool handled    = doc["handled"] | false;
-  String remoteId = doc["remoteId"] | "";
-  String button   = doc["button"]   | "";
+  // Şifre güncelleme
+  data = firebaseGET("settings/" + String(DEVICE_ID) + "/morsePassword");
+  if (data.length() > 2 && data != "null") {
+    data.replace("\"", "");
+    data.trim();
+    if (data.length() > 0 && data != morsePassword) {
+      morsePassword = data;
+      Serial.println("🔑 Yeni şifre: " + morsePassword);
+    }
+  }
 
-  if (!handled && remoteId.length() && button.length()) {
-    Serial.println("🔔 Web'den öğrenme isteği: " + remoteId + ", " + button + " - Lütfen kumanda tuşuna basın (10s)...");
+  // IR öğrenme isteği (kilit açıksa)
+  if (!systemLocked) {
+    data = firebaseGET("learnRequests/" + String(DEVICE_ID));
+    if (data.indexOf("\"handled\":false") >= 0) {
+      DynamicJsonDocument doc(512);
+      if (deserializeJson(doc, data) == DeserializationError::Ok) {
+        String remoteId = doc["remoteId"] | "";
+        String button = doc["button"] | "";
+        if (remoteId.length() > 0 && button.length() > 0) {
+          Serial.println("\n📡 WEB: Sinyal bekleniyor - " + button);
 
-    unsigned long start = millis();
-    bool ok = false;
-    while (millis() - start < 10000UL) {
-      if (irrecv.decode(&results)) {
-        Serial.println("✅ Sinyal alındı!");
-        Serial.println(resultToHumanReadableBasic(&results));
-        uploadLearned(remoteId, button, results);
-        irrecv.resume();
-        ok = true;
-        break;
+          unsigned long start = millis();
+          bool ok = false;
+          while (millis() - start < 10000) {  // 10 sn
+            if (irrecv.decode(&irResults)) {
+              uploadIRSignal(remoteId, button, irResults);
+              irrecv.resume();
+              ok = true;
+              break;
+            }
+            delay(10); // Task içinde hafif bekleme
+          }
+          if (!ok) Serial.println("⏱️ Zaman aşımı!");
+          firebasePATCH("learnRequests/" + String(DEVICE_ID),
+                        "{\"handled\":true,\"success\":" + String(ok ? "true" : "false") + "}");
+        }
       }
-      delay(10);
-      yield();
-    }
-    
-    if (!ok) {
-      Serial.println("⏱️ Süre doldu, sinyal alınamadı.");
     }
 
-    DynamicJsonDocument patch(256);
-    patch["handled"]   = true;
-    patch["handledAt"] = millis();
-    patch["success"]   = ok;
-
-    String s;
-    serializeJson(patch, s);
-    httpPATCH(lrPath, s);
+    // IR gönderme komutu
+    data = firebaseGET("commands/" + String(DEVICE_ID));
+    if (data.indexOf("\"executed\":false") >= 0) {
+      DynamicJsonDocument doc(512);
+      if (deserializeJson(doc, data) == DeserializationError::Ok) {
+        String remoteId = doc["remoteId"] | "";
+        String button = doc["button"] | "";
+        if (remoteId.length() > 0 && button.length() > 0) {
+          Serial.println("\n📤 WEB: Gönderiliyor - " + button);
+          sendIRSignal(remoteId, button);
+          firebasePATCH("commands/" + String(DEVICE_ID), "{\"executed\":true}");
+        }
+      }
+    }
   }
 }
 
-unsigned long lastPoll = 0;
+// ==================== WEB TASK (FreeRTOS) ====================
+void webTask(void *parameter) {
+  const TickType_t xDelay = 10000 / portTICK_PERIOD_MS; // 10 saniye
 
+  for (;;) {
+    if (WiFi.status() == WL_CONNECTED) {
+      // Web komutlarını kontrol et
+      checkWebCommands();
+    }
+    vTaskDelay(xDelay);
+  }
+}
+
+// ==================== MORSE FONKSİYONLARI ====================
+void processMorseButton() {
+  bool btnState = digitalRead(BUTTON_PIN);
+  unsigned long now = millis();
+
+  // Buton basıldı (HIGH -> LOW)
+  if (lastBtnState == HIGH && btnState == LOW) {
+    btnDownTime = now;
+  }
+
+  // Buton bırakıldı (LOW -> HIGH)
+  if (lastBtnState == LOW && btnState == HIGH) {
+    unsigned long duration = now - btnDownTime;
+
+    if (duration > 30) {  // Debounce
+      if (duration < SHORT_PRESS) {
+        morseInput += ".";
+        Serial.print(".");
+      } else {
+        morseInput += "-";
+        Serial.print("-");
+      }
+      lastInputTime = now;
+      waitingForTimeout = true;
+    }
+  }
+
+  lastBtnState = btnState;
+
+  // Timeout kontrolü - şifreyi değerlendir
+  if (waitingForTimeout && (now - lastInputTime) > INPUT_TIMEOUT) {
+    waitingForTimeout = false;
+    Serial.println();
+
+    if (morseInput == morsePassword) {
+    systemLocked = !systemLocked;
+
+    if (systemLocked) {
+      Serial.println("════════════════════════");
+      Serial.println("   🔒 SİSTEM KİLİTLİ");
+      Serial.println("════════════════════════");
+    } else {
+      Serial.println("════════════════════════");
+      Serial.println("   🔓 SİSTEM AÇIK");
+      Serial.println("════════════════════════");
+    }
+
+    // 🚀 Kilit durumunu güncelle (Web arayüzü ve Firebase doğru görsün)
+    updateFirebaseLockStatus();
+
+    // ❗ PUT değildi → PATCH kullandık. Bu sadece locked alanını günceller
+    firebasePATCH("deviceStatus/" + String(DEVICE_ID),
+                  "{\"locked\":" + String(systemLocked ? "true" : "false") + "}");
+
+    // Reset
+    morseInput = "";
+    waitingForTimeout = false;
+    lastBtnState = HIGH;
+    btnDownTime = 0;
+    lastInputTime = 0;
+
+    return;
+}
+ 
+    else {
+      Serial.println("❌ Yanlış şifre: " + morseInput);
+      Serial.println("   Doğru şifre: " + morsePassword);
+    }
+
+    // Hatalı girişte sadece morseInput sıfırlanır
+    morseInput = "";
+  }
+}
+
+
+// ==================== SERİ KOMUTLAR ====================
+void processSerialCommand() {
+  if (!Serial.available()) return;
+
+  String cmd = Serial.readStringUntil('\n');
+  cmd.trim();
+
+  if (cmd == "status") {
+    Serial.println(systemLocked ? "🔒 KİLİTLİ" : "🔓 AÇIK");
+    Serial.println("Şifre: " + morsePassword);
+  }
+  else if (cmd == "unlock") {
+    systemLocked = false;
+    Serial.println("🔓 Kilit açıldı!");
+    updateFirebaseLockStatus();
+  }
+  else if (cmd == "lock") {
+    systemLocked = true;
+    Serial.println("🔒 Kilitlendi!");
+    updateFirebaseLockStatus();
+  }
+  else if (cmd.startsWith("l ")) {
+    if (systemLocked) {
+      Serial.println("🔒 Sistem kilitli!");
+      return;
+    }
+
+    int sp = cmd.indexOf(' ', 2);
+    if (sp > 0) {
+      String remoteId = cmd.substring(2, sp);
+      String button = cmd.substring(sp + 1);
+
+      Serial.println("📡 10 saniye içinde kumandaya basın...");
+      unsigned long start = millis();
+
+      while (millis() - start < 10000) {
+        if (irrecv.decode(&irResults)) {
+          uploadIRSignal(remoteId, button, irResults);
+          irrecv.resume();
+          return;
+        }
+        delay(10);
+      }
+      Serial.println("⏱️ Zaman aşımı!");
+    }
+  }
+  else if (cmd.startsWith("p ")) {
+    if (systemLocked) {
+      Serial.println("🔒 Sistem kilitli!");
+      return;
+    }
+
+    int sp = cmd.indexOf(' ', 2);
+    if (sp > 0) {
+      String remoteId = cmd.substring(2, sp);
+      String button = cmd.substring(sp + 1);
+      sendIRSignal(remoteId, button);
+    }
+  }
+}
+
+// ==================== SETUP & LOOP ====================
 void setup() {
   Serial.begin(115200);
-  delay(300);
-  Serial.println();
-  Serial.println("📡 IR Kumanda Sistemi (Firebase + EPSON destekli)");
+  delay(500);
 
-  // WiFi bağlantısı
+  Serial.println("\n╔════════════════════════════════════╗");
+  Serial.println("║  IR Kumanda + Morse Kilit Sistemi  ║");
+  Serial.println("╚════════════════════════════════════╝\n");
+
+  // Buton
+  pinMode(BUTTON_PIN, INPUT_PULLUP);
+
+  // IR
+  irsend.begin();
+  irrecv.enableIRIn();
+
+  // WiFi
+  Serial.print("WiFi bağlanıyor");
   WiFi.begin(WIFI_SSID, WIFI_PASS);
-  Serial.print("WiFi'ye bağlanıyor");
-  unsigned long start = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - start < 20000UL) {
-    Serial.print('.');
+
+  int timeout = 40;  // 20 saniye
+  while (WiFi.status() != WL_CONNECTED && timeout-- > 0) {
+    Serial.print(".");
     delay(500);
   }
   Serial.println();
 
   if (WiFi.status() == WL_CONNECTED) {
-    Serial.print("✅ WiFi bağlı: ");
+    Serial.print("✅ WiFi: ");
     Serial.println(WiFi.localIP());
+    client.setInsecure();
+    updateFirebaseLockStatus();
+
+    // MQTT Başlat
+    mqttClient.setServer(MQTT_SERVER, MQTT_PORT);
+    mqttClient.setCallback(mqttCallback);
+    mqttClient.setBufferSize(4096); // Büyük IR paketleri için buffer artırıldı
+
+    /* 
+    // FreeRTOS Web Görevi (Web komutları ayrı task'ta)
+    // MQTT'ye geçildiği için polling kapatıldı.
+    xTaskCreatePinnedToCore(
+      webTask,          // Task fonksiyonu
+      "WebTask",        // Adı
+      8192,             // Stack boyutu
+      NULL,             // Parametre yok
+      1,                // Öncelik
+      &webTaskHandle,   // Handle
+      0                 // Core ID (ESP32-S2 tek core)
+    );
+    Serial.println("🌐 WebTask başlatıldı.");
+    */
   } else {
-    Serial.println("❌ WiFi bağlanamadı, yine de IR seri komutlar çalışır ama Firebase offline.");
+    Serial.println("❌ WiFi bağlanamadı!");
   }
 
-  // Prototip için sertifika kontrolünü kapatıyoruz (setInsecure)
-  client.setInsecure();
-
-  irsend.begin();
-  irrecv.enableIRIn();
-
-  Serial.println("Hazır. Komutlar: 'l <remoteId> <button>', 'p <remoteId> <button>', 'print'");
+  Serial.println("\n🔒 Sistem KİLİTLİ");
+  Serial.println("📌 Morse Şifresi: " + morsePassword);
+  Serial.println("   • Kısa basış (<300ms) = nokta (.)");
+  Serial.println("   • Uzun basış (>=300ms) = çizgi (-)");
+  Serial.println("   • 1.0 sn bekle = şifre kontrolü");
+  Serial.println("🌐 Web kontrol: 10 sn aralıklarla (ayrı task)\n");
 }
 
 void loop() {
-  // ====== Serial üzerinden manuel kontrol ======
-  if (Serial.available()) {
-    String line = Serial.readStringUntil('\n');
-    line.trim();
-    if (line.length() == 0) return;
+  // 1. Morse butonu - HER ZAMAN öncelikli, loop bloklanmıyor
+  processMorseButton();
 
-    if (line.startsWith("l ")) {
-      // Öğrenme modu
-      int sp1 = line.indexOf(' ', 2);
-      if (sp1 > 0) {
-        String remoteId = line.substring(2, sp1);
-        String button   = line.substring(sp1 + 1);
-        Serial.println("📡 Öğrenme modu: " + remoteId + " / " + button + " - 10 saniye içinde kumandaya basın.");
-        unsigned long start = millis();
-        bool ok = false;
-        while (millis() - start < 10000UL) {
-          if (irrecv.decode(&results)) {
-            Serial.println("✅ Sinyal alındı!");
-            Serial.println(resultToHumanReadableBasic(&results));
-            uploadLearned(remoteId, button, results);
-            irrecv.resume();
-            ok = true;
-            break;
-          }
-          delay(10);
-          yield();
-        }
-        if (!ok) Serial.println("⏱️ Süre doldu, sinyal alınamadı.");
-      } else {
-        Serial.println("Kullanım: l <remoteId> <buttonName>");
-      }
-    }
-    else if (line.startsWith("p ")) {
-      // Kayıtlı sinyali gönder
-      int sp1 = line.indexOf(' ', 2);
-      if (sp1 > 0) {
-        String remoteId = line.substring(2, sp1);
-        String button   = line.substring(sp1 + 1);
-        processSendCommand(remoteId, button, String("serial_cmd"));
-      } else {
-        Serial.println("Kullanım: p <remoteId> <buttonName>");
-      }
-    }
-    else if (line == "print") {
-      // Sadece gelen IR sinyalini çöz ve yaz
-      Serial.println("🔎 Pasif dinleme: bir sinyal bekleniyor (5s)");
-      unsigned long start = millis();
-      while (millis() - start < 5000UL) {
-        if (irrecv.decode(&results)) {
-          Serial.println(resultToHumanReadableBasic(&results));
-          irrecv.resume();
-          break;
-        }
-        delay(10);
-        yield();
-      }
-    }
-    else {
-      Serial.println("❓ Bilinmeyen komut. Kullanılabilir: l / p / print");
-    }
+  // 2. Seri komutlar
+  processSerialCommand();
+
+  // 3. MQTT Loop
+  if (!mqttClient.connected()) {
+    reconnectMQTT();
   }
+  mqttClient.loop();
 
-  // ====== Periyodik Firebase polling ======
-  if (WiFi.status() == WL_CONNECTED && millis() - lastPoll > 2000UL) {
-    lastPoll = millis();
-    loopPollLearnRequests();
-    loopPollCommands();
-  }
-
-  // Pasif dinleme (debug için)
-  if (irrecv.decode(&results)) {
-    Serial.println("🔎 Pasif Alım:");
-    Serial.println(resultToHumanReadableBasic(&results));
-    irrecv.resume();
+  // 4. IR Öğrenme Döngüsü (MQTT'den tetiklenir)
+  if (isLearning) {
+    if (millis() - learnStartTime > 10000) {
+      Serial.println("⏱️ IR Öğrenme zaman aşımı!");
+      isLearning = false;
+    } else {
+      if (irrecv.decode(&irResults)) {
+        uploadIRSignal(learnRemoteId, learnButton, irResults);
+        irrecv.resume();
+        isLearning = false;
+      }
+    }
   }
 
   delay(10);
