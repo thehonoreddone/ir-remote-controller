@@ -14,4 +14,7 @@ Thumbs.db
 *.tmp
 *.log
 
-serviseAccountKey.json
+# Firebase Service Account Keys (gizli - ASLA commit etme!)
+serviceAccountKey.json
+**/serviceAccountKey.json
+docker/bridge/serviceAccountKey.json

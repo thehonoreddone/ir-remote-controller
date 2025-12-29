@@ -245,11 +245,36 @@ function setupFirebaseListeners() {
     }
   });
 
-  // executed=true olduğunda logla ve tekrar publish etme
+  // child_changed: YENİ KOMUT (executed=false) veya işlenmiş komut (executed=true)
   db.ref('commands').on('child_changed', (snapshot) => {
     const deviceId = snapshot.key;
     const data = snapshot.val();
-    if (data && data.executed === true) {
+    
+    // YENİ KOMUT - executed=false ise MQTT'ye gönder
+    if (data && data.executed === false && data.remoteId && data.button) {
+      console.log(`\n${'═'.repeat(50)}`);
+      console.log('📥 FIREBASE COMMANDS GÜNCELLENDİ (YENİ KOMUT)');
+      console.log(`${'═'.repeat(50)}`);
+      console.log(`Device ID: ${deviceId}`);
+      console.log(`Data:`, JSON.stringify(data, null, 2));
+      const mqttPayload = {
+        remoteId: data.remoteId,
+        button: data.button,
+        requestId: data.requestId || `fb_${Date.now()}`,
+        timestamp: Date.now()
+      };
+      console.log(`Payload:`, JSON.stringify(mqttPayload, null, 2));
+      mqttClient.publish(`home/${deviceId}/cmd/ir/send`, JSON.stringify(mqttPayload), { qos: 1 }, (err) => {
+        if (err) {
+          console.error(`❌ MQTT publish hatası:`, err);
+        } else {
+          console.log(`✅ MQTT mesajı gönderildi!`);
+        }
+      });
+      console.log(`${'─'.repeat(50)}\n`);
+    }
+    // İŞLENMİŞ KOMUT - sadece log
+    else if (data && data.executed === true) {
       console.log(`\n${'═'.repeat(50)}`);
       console.log('✅ Komut işlendi (executed=true)');
       console.log(`${'═'.repeat(50)}`);

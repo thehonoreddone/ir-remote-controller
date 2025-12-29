@@ -355,162 +355,92 @@ void uploadIRSignal(const String& remoteId, const String& button, decode_results
   }
 }
 
+// ========== EPSON PROJEKTÖR İÇİN - sendEpson() KULLANARAK ==========
 void sendIRSignal(const String& remoteId, const String& button) {
   Serial.println("\n════════════════════════════════════");
-  Serial.println("  📤 IR SİNYAL GÖNDERİMİ");
+  Serial.println("  📤 EPSON IR SİNYAL GÖNDERİMİ");
   Serial.println("════════════════════════════════════");
-  Serial.println("Remote: " + remoteId);
-  Serial.println("Button: " + button);
+  Serial.println("Kumanda: " + remoteId + " | Buton: " + button);
   
   String path = "remotes/" + remoteId + "/buttons/" + button;
-  Serial.println("Firebase Path: " + path);
-  
   String json = firebaseGET(path);
-  Serial.println("Firebase Response Length: " + String(json.length()));
 
   if (json.length() < 10) {
-    Serial.println("❌ Sinyal bulunamadı! Firebase'de kayıt yok.");
-    Serial.println("Alınan veri: " + json);
+    Serial.println("❌ Sinyal bulunamadı!");
     ledError();
     return;
   }
 
   DynamicJsonDocument doc(16384);
-  DeserializationError err = deserializeJson(doc, json);
-  if (err != DeserializationError::Ok) {
-    Serial.println("❌ JSON parse hatası: " + String(err.c_str()));
+  if (deserializeJson(doc, json) != DeserializationError::Ok) {
+    Serial.println("❌ JSON hatası!");
     ledError();
     return;
   }
 
-  const char* proto = doc["protocol"] | "UNKNOWN";
-  uint32_t value = doc["value"] | 0;
+  // EPSON protokolü için value ve bits al
+  uint64_t value = doc["value"] | 0;
   uint16_t bits = doc["bits"] | 0;
   JsonArray raw = doc["raw"];
-  
-  Serial.println("Protokol: " + String(proto));
-  Serial.println("Value: 0x" + String(value, HEX));
+
+  Serial.println("Value: 0x" + String((uint32_t)value, HEX));
   Serial.println("Bits: " + String(bits));
-  Serial.println("Raw Length: " + String(raw.size()));
 
   irrecv.disableIRIn();
-  // IR işlemi sırasında MQTT keepalive'ı kontrol et
   mqttClient.loop();
   delay(50);
 
   bool sent = false;
-  int repeatCount = 3; // Tekrar sayısını artırdık (Projeksiyonlar için önemli)
 
-  // 1. YÖNTEM: Protokol ile Gönderim
-  // Bilinen protokolleri dene - SADECE value > 0 ise (0 ise protokol anlamsız)
-  if (bits > 0 && value > 0) {
-    Serial.println("📤 Protokol ile gönderiliyor: " + String(proto) + " (value=0x" + String(value, HEX) + ")");
-    if (strcmp(proto, "NEC") == 0) {
-      for(int i=0; i<repeatCount; i++) { irsend.sendNEC(value, bits); delay(40); }
-      sent = true;
-    }
-    else if (strcmp(proto, "EPSON") == 0) {
-      for(int i=0; i<repeatCount; i++) { irsend.sendEpson(value, bits); delay(40); }
-      sent = true;
-    }
-    else if (strcmp(proto, "SAMSUNG") == 0) {
-      for(int i=0; i<repeatCount; i++) { irsend.sendSAMSUNG(value, bits); delay(40); }
-      sent = true;
-    }
-    else if (strcmp(proto, "SONY") == 0) {
-      for(int i=0; i<repeatCount; i++) { irsend.sendSony(value, bits); delay(40); }
-      sent = true;
-    }
-    else if (strcmp(proto, "LG") == 0) {
-      for(int i=0; i<repeatCount; i++) { irsend.sendLG(value, bits); delay(40); }
-      sent = true;
-    }
-    else if (strcmp(proto, "PANASONIC") == 0) {
-      for(int i=0; i<repeatCount; i++) { irsend.sendPanasonic(value, bits); delay(40); }
-      sent = true;
-    }
-    else if (strcmp(proto, "JVC") == 0) {
-      for(int i=0; i<repeatCount; i++) { irsend.sendJVC(value, bits, false); delay(40); }
-      sent = true;
-    }
-    else if (strcmp(proto, "RC5") == 0) {
-      for(int i=0; i<repeatCount; i++) { irsend.sendRC5(value, bits); delay(40); }
-      sent = true;
-    }
-    else if (strcmp(proto, "RC6") == 0) {
-      for(int i=0; i<repeatCount; i++) { irsend.sendRC6(value, bits); delay(40); }
-      sent = true;
-    }
-  }
-
-  // 2. YÖNTEM: Raw Gönderim (EN GÜVENİLİR)
-  // Projeksiyon cihazları standart protokolleri modifiye eder, Raw en güvenlisidir.
-  // Value 0 olduğunda SADECE Raw çalışır!
-  if (raw.size() > 0) {
-    if (value == 0) {
-      Serial.println("⚠️ Value=0, protokol atlanıyor. SADECE Raw gönderilecek!");
-    } else if (sent) {
-      Serial.println("ℹ️ Protokol gönderildi, garanti için Raw da gönderiliyor...");
-    }
-    delay(150); // Protokol gönderimi sonrası biraz bekle (projektörler için önemli)
-    
-    uint16_t rawBuf[RAW_BUF_SIZE];
-    size_t len = min((size_t)raw.size(), (size_t)RAW_BUF_SIZE);
-
-    for (size_t i = 0; i < len; i++) {
-      rawBuf[i] = raw[i].as<uint16_t>();
-    }
-
-    Serial.println("📤 Raw Sinyal Gönderiliyor (" + String(len) + " uzunluk)...");
-    
-    // Projektörler için farklı frekanslar ve daha uzun delay dene
-    // EPSON projektörler genellikle 38kHz kullanır
-    int rawRepeat = 5; // Daha fazla tekrar (projektörler için)
-    
-    for(int i=0; i<rawRepeat; i++) {
-      irsend.sendRaw(rawBuf, len, 38);  // 38kHz
-      delay(100);  // Daha uzun bekleme (projektörler sinyal arası gap ister)
+  // 1. YÖNTEM: sendEpson() ile gönder (value varsa)
+  if (value > 0 && bits > 0) {
+    Serial.println("📤 sendEpson() ile gönderiliyor...");
+    for(int i = 0; i < 5; i++) {
+      irsend.sendEpson(value, bits);
+      delay(100);
       mqttClient.loop();
       Serial.print(".");
     }
-    Serial.println(" Tamamlandı!");
+    Serial.println(" OK");
+    sent = true;
+  }
+  
+  // 2. YÖNTEM: Raw ile gönder (value yoksa veya ek olarak)
+  if (raw.size() > 0) {
+    if (!sent) Serial.println("📤 Raw ile gönderiliyor...");
+    else Serial.println("📤 Raw ile de gönderiliyor (garanti)...");
     
-    // Bazı projektörler 36kHz kullanır, onu da deneyelim
-    Serial.println("📤 36kHz ile de deneniyor...");
-    delay(200);
-    for(int i=0; i<3; i++) {
-      irsend.sendRaw(rawBuf, len, 36);  // 36kHz alternatif
-      delay(100);
-      mqttClient.loop();
+    uint16_t rawBuf[RAW_BUF_SIZE];
+    size_t len = min((size_t)raw.size(), (size_t)RAW_BUF_SIZE);
+    for (size_t i = 0; i < len; i++) {
+      rawBuf[i] = raw[i].as<uint16_t>();
     }
     
+    delay(150);
+    for(int i = 0; i < 5; i++) {
+      irsend.sendRaw(rawBuf, len, 38);
+      delay(100);
+      mqttClient.loop();
+      Serial.print(".");
+    }
+    Serial.println(" OK");
     sent = true;
   }
 
   delay(50);
-  mqttClient.loop();  // IR işleminden sonra
   irrecv.enableIRIn();
 
   if (sent) {
-    Serial.println("\n✅ IR SİNYALİ GÖNDERİLDİ!");
-    Serial.println("════════════════════════════════════\n");
-    ledCommandSent();  // Gönderim başarılı LED bildirimi
-    
-    // MQTT üzerinden gönderim bildirimi
-    String logTopic = "home/" + String(DEVICE_ID) + "/event/ir_sent";
-    String logJson = "{\"remoteId\":\"" + remoteId + "\",\"button\":\"" + button + "\",\"success\":true,\"timestamp\":" + String(millis()) + "}";
-    mqttClient.publish(logTopic.c_str(), logJson.c_str());
+    Serial.println("✅ Sinyal gönderildi!");
+    ledCommandSent();
   } else {
-    Serial.println("\n❌ IR SİNYALİ GÖNDERİLEMEDİ!");
-    Serial.println("Sebep: Protokol tanınmadı veya raw data yok");
-    Serial.println("════════════════════════════════════\n");
-    ledError();  // Hata LED bildirimi
-    
-    // MQTT üzerinden hata bildirimi
-    String logTopic = "home/" + String(DEVICE_ID) + "/event/ir_sent";
-    String logJson = "{\"remoteId\":\"" + remoteId + "\",\"button\":\"" + button + "\",\"success\":false,\"error\":\"unknown_protocol\"}";
-    mqttClient.publish(logTopic.c_str(), logJson.c_str());
+    Serial.println("❌ Gönderilecek veri yok!");
+    ledError();
   }
+  Serial.println("════════════════════════════════════\n");
+  
+  // Firebase'i güncelle
+  firebasePATCH("commands/" + String(DEVICE_ID), "{\"executed\":true}");
 }
 
 // ==================== WEB KOMUTLARI (AYRI TASK’TA ÇALIŞACAK) ====================
